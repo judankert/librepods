@@ -13,6 +13,7 @@ import kotlinx.coroutines.launch
 import me.kavishdevar.librepods.BuildConfig
 import me.kavishdevar.librepods.billing.BillingManager
 import me.kavishdevar.librepods.data.XposedRemotePrefProvider
+import me.kavishdevar.librepods.utils.AutoTransparencyController
 import kotlin.math.roundToInt
 
 data class AppSettingsUiState(
@@ -20,6 +21,9 @@ data class AppSettingsUiState(
     val conversationalAwarenessPauseMusicEnabled: Boolean = false,
     val relativeConversationalAwarenessVolumeEnabled: Boolean = true,
     val disconnectWhenNotWearing: Boolean = false,
+    val autoTransparencyEnabled: Boolean = false,
+    val autoTransparencyPreferredMode: Int = AutoTransparencyController.MODE_NOISE_CANCELLATION,
+    val autoTransparencyLearnFromManualChanges: Boolean = false,
     val takeoverWhenDisconnected: Boolean = false,
     val takeoverWhenIdle: Boolean = false,
     val takeoverWhenMusic: Boolean = false,
@@ -49,8 +53,30 @@ class AppSettingsViewModel(application: Application) : AndroidViewModel(applicat
     private val xposedRemotePref = XposedRemotePrefProvider.create()
 
     val sharedPrefListener = SharedPreferences.OnSharedPreferenceChangeListener { sharedPref, key ->
-        if (key == "connection_successful") {
-            _uiState.update { it.copy(connectionSuccessful = sharedPref.getBoolean(key, false)) }
+        when (key) {
+            "connection_successful" -> {
+                _uiState.update { it.copy(connectionSuccessful = sharedPref.getBoolean(key, false)) }
+            }
+            AutoTransparencyController.KEY_ENABLED -> {
+                _uiState.update {
+                    it.copy(autoTransparencyEnabled = sharedPref.getBoolean(key, false))
+                }
+            }
+            AutoTransparencyController.KEY_PREFERRED_MODE -> {
+                _uiState.update {
+                    it.copy(
+                        autoTransparencyPreferredMode = sharedPref.getInt(
+                            key,
+                            AutoTransparencyController.MODE_NOISE_CANCELLATION
+                        )
+                    )
+                }
+            }
+            AutoTransparencyController.KEY_LEARN_FROM_MANUAL_CHANGES -> {
+                _uiState.update {
+                    it.copy(autoTransparencyLearnFromManualChanges = sharedPref.getBoolean(key, false))
+                }
+            }
         }
     }
 
@@ -139,6 +165,15 @@ class AppSettingsViewModel(application: Application) : AndroidViewModel(applicat
                 conversationalAwarenessPauseMusicEnabled = sharedPreferences.getBoolean("conversational_awareness_pause_music", false),
                 relativeConversationalAwarenessVolumeEnabled = sharedPreferences.getBoolean("relative_conversational_awareness_volume", true),
                 disconnectWhenNotWearing = sharedPreferences.getBoolean("disconnect_when_not_wearing", false),
+                autoTransparencyEnabled = sharedPreferences.getBoolean(AutoTransparencyController.KEY_ENABLED, false),
+                autoTransparencyPreferredMode = sharedPreferences.getInt(
+                    AutoTransparencyController.KEY_PREFERRED_MODE,
+                    AutoTransparencyController.MODE_NOISE_CANCELLATION
+                ),
+                autoTransparencyLearnFromManualChanges = sharedPreferences.getBoolean(
+                    AutoTransparencyController.KEY_LEARN_FROM_MANUAL_CHANGES,
+                    false
+                ),
                 takeoverWhenDisconnected = sharedPreferences.getBoolean("takeover_when_disconnected", false),
                 takeoverWhenIdle = sharedPreferences.getBoolean("takeover_when_idle", false),
                 takeoverWhenMusic = sharedPreferences.getBoolean("takeover_when_music", false),
@@ -175,6 +210,28 @@ class AppSettingsViewModel(application: Application) : AndroidViewModel(applicat
     fun setDisconnectWhenNotWearing(enabled: Boolean) {
         sharedPreferences.edit { putBoolean("disconnect_when_not_wearing", enabled) }
         _uiState.update { it.copy(disconnectWhenNotWearing = enabled) }
+    }
+
+    fun setAutoTransparencyEnabled(enabled: Boolean) {
+        sharedPreferences.edit { putBoolean(AutoTransparencyController.KEY_ENABLED, enabled) }
+        _uiState.update { it.copy(autoTransparencyEnabled = enabled) }
+    }
+
+    fun setAutoTransparencyPreferredMode(mode: Int) {
+        if (!AutoTransparencyController.isValidMode(mode)) return
+
+        sharedPreferences.edit {
+            putInt(AutoTransparencyController.KEY_PREFERRED_MODE, mode)
+            putBoolean(AutoTransparencyController.KEY_PREFERRED_MODE_INITIALIZED, true)
+        }
+        _uiState.update { it.copy(autoTransparencyPreferredMode = mode) }
+    }
+
+    fun setAutoTransparencyLearnFromManualChanges(enabled: Boolean) {
+        sharedPreferences.edit {
+            putBoolean(AutoTransparencyController.KEY_LEARN_FROM_MANUAL_CHANGES, enabled)
+        }
+        _uiState.update { it.copy(autoTransparencyLearnFromManualChanges = enabled) }
     }
 
     fun setTakeoverWhenDisconnected(enabled: Boolean) {

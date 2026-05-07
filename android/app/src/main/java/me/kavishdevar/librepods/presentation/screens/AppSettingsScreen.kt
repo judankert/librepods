@@ -95,6 +95,7 @@ import me.kavishdevar.librepods.presentation.theme.DesignSystem
 import me.kavishdevar.librepods.presentation.theme.LocalDesignSystem
 import me.kavishdevar.librepods.presentation.theme.MaterialTypography
 import me.kavishdevar.librepods.presentation.viewmodel.AppSettingsViewModel
+import me.kavishdevar.librepods.utils.AutoTransparencyController
 import me.kavishdevar.librepods.utils.XposedState
 import java.util.concurrent.TimeUnit
 
@@ -118,6 +119,49 @@ fun AppSettingsScreen(
     val descriptionState = remember { TextFieldState() }
     val subjectFocusRequester = remember { FocusRequester() }
     val descriptionFocusRequester = remember { FocusRequester() }
+    val showAutoTransparencyModeDialog = remember { mutableStateOf(false) }
+
+    val autoTransparencyModeOptions = listOf(
+        AutoTransparencyController.MODE_NOISE_CANCELLATION to stringResource(R.string.noise_cancellation),
+        AutoTransparencyController.MODE_ADAPTIVE to stringResource(R.string.adaptive),
+        AutoTransparencyController.MODE_TRANSPARENCY to stringResource(R.string.transparency),
+        AutoTransparencyController.MODE_OFF to stringResource(R.string.off)
+    )
+    val selectedAutoTransparencyModeLabel =
+        autoTransparencyModeOptions.firstOrNull { it.first == state.autoTransparencyPreferredMode }?.second
+            ?: stringResource(R.string.noise_cancellation)
+
+    if (showAutoTransparencyModeDialog.value) {
+        AlertDialog(
+            onDismissRequest = { showAutoTransparencyModeDialog.value = false },
+            title = { Text(stringResource(R.string.auto_transparency_preferred_mode)) },
+            text = {
+                Column {
+                    autoTransparencyModeOptions.forEach { (mode, label) ->
+                        TextButton(
+                            onClick = {
+                                viewModel.setAutoTransparencyPreferredMode(mode)
+                                showAutoTransparencyModeDialog.value = false
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = label,
+                                textAlign = TextAlign.Start,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { showAutoTransparencyModeDialog.value = false }) {
+                    Text(stringResource(R.string.cancel))
+                }
+            }
+        )
+    }
 
     val m3eEnabled = LocalDesignSystem.current == DesignSystem.Material
     val topPadding = if (m3eEnabled) 16.dp else WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + 84.dp
@@ -261,6 +305,32 @@ fun AppSettingsScreen(
                 independent = true,
                 enabled = state.isPremium
             )
+
+            StyledList(title = stringResource(R.string.auto_transparency)) {
+                StyledToggle(
+                    label = stringResource(R.string.auto_transparency),
+                    description = stringResource(R.string.auto_transparency_description),
+                    checked = state.autoTransparencyEnabled,
+                    onCheckedChange = viewModel::setAutoTransparencyEnabled
+                )
+
+                StyledListItem(
+                    name = stringResource(R.string.auto_transparency_preferred_mode),
+                    description = selectedAutoTransparencyModeLabel,
+                    onClick = { showAutoTransparencyModeDialog.value = true },
+                    enabled = state.autoTransparencyEnabled
+                )
+
+                StyledToggle(
+                    label = stringResource(R.string.auto_transparency_learn_from_manual_changes),
+                    description = stringResource(R.string.auto_transparency_learn_from_manual_changes_description),
+                    checked = state.autoTransparencyLearnFromManualChanges,
+                    onCheckedChange = viewModel::setAutoTransparencyLearnFromManualChanges,
+                    enabled = state.autoTransparencyEnabled
+                )
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
 
 //            if (!BuildConfig.PLAY_BUILD) {
 //                Spacer(modifier = Modifier.height(16.dp))

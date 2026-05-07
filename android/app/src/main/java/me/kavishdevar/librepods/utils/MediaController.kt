@@ -21,6 +21,7 @@
 package me.kavishdevar.librepods.utils
 
 import android.content.SharedPreferences
+import android.media.AudioAttributes
 import android.media.AudioManager
 import android.media.AudioPlaybackConfiguration
 import android.os.Build
@@ -50,6 +51,9 @@ object MediaController {
     private const val PLAYBACK_DEBOUNCE_MS = 300L
     private var lastPlaybackCallbackAt: Long = 0L
     private var lastKnownIsMusicActive: Boolean? = null
+    private var lastNotifiedIsMusicActive: Boolean? = null
+    private var lastPlaybackStateNotifyAt: Long = 0L
+    private const val PLAYBACK_STATE_NOTIFY_DEBOUNCE_MS = 500L
 
     private const val PAUSED_FOR_OTHER_DEVICE_CLEAR_MS = 500L
     private val clearPausedForOtherDeviceRunnable = Runnable {
@@ -65,6 +69,7 @@ object MediaController {
 
     private var lastPlayWithReplay: Boolean = false
     private var lastPlayTime: Long = 0L
+    var playbackStateListener: ((Boolean) -> Unit)? = null
 
     fun initialize(audioManager: AudioManager, sharedPreferences: SharedPreferences) {
         if (this::audioManager.isInitialized) {
@@ -104,11 +109,14 @@ object MediaController {
             val isActive = audioManager.isMusicActive
             Log.d("MediaController", "Playback config changed, iPausedTheMedia: $iPausedTheMedia, isActive: $isActive, pausedForOtherDevice: $pausedForOtherDevice, lastKnownIsMusicActive: $lastKnownIsMusicActive")
 
+            val isLikelyPlayingMedia = isLikelyPlayingMedia(configs, isActive)
+            maybeNotifyPlaybackStateChanged(now, isLikelyPlayingMedia)
+
             if (!isActive && lastPlayWithReplay && now - lastPlayTime < 2500L) {
                 Log.d("MediaController", "Music paused shortly after play with replay; retrying play")
                 lastPlayWithReplay = false
                 sendPlay()
-                lastKnownIsMusicActive = true
+                updateLastKnownMusicActive(true)
                 return
             }
 
@@ -121,7 +129,7 @@ object MediaController {
 
             if (now - lastSelfActionAt < SELF_ACTION_IGNORE_MS) {
                 Log.d("MediaController", "Ignoring playback callback because it's likely caused by our own action (${now - lastSelfActionAt}ms since last self-action)")
-                lastKnownIsMusicActive = isActive
+                updateLastKnownMusicActive(isActive)
                 return
             }
 
@@ -166,7 +174,7 @@ object MediaController {
                     Log.d("MediaController", "Still not active while pausedForOtherDevice; will clear state after timeout")
                 }
 
-                lastKnownIsMusicActive = isActive
+                updateLastKnownMusicActive(isActive)
                 return
             }
 
@@ -198,13 +206,18 @@ object MediaController {
                 }
             }
 
-            lastKnownIsMusicActive = hasNewMusicOrMovie && isActive
+            updateLastKnownMusicActive(hasNewMusicOrMovie && isActive)
         }
     }
 
     @Synchronized
     fun getMusicActive(): Boolean {
         return audioManager.isMusicActive
+    }
+
+    @Synchronized
+    fun getLastKnownMusicActive(): Boolean? {
+        return lastNotifiedIsMusicActive ?: lastKnownIsMusicActive
     }
 
     @Synchronized
@@ -359,5 +372,59 @@ object MediaController {
                 }
             }
         })
+    }
+
+    private fun isLikelyPlayingMedia(
+        configs: List<AudioPlaybackConfiguration>?,
+        isMusicActive: Boolean
+    ): Boolean {
+        if (!isMusicActive) return false
+        val list = configs ?: return false
+
+        val result = list.any { config ->
+            val attrs = config.audioAttributes ?: return@any false
+            val isMediaUsage = attrs.usage == AudioAttributes.USAGE_MEDIA
+            val isMusicOrMovie =
+                attrs.contentType == AudioAttributes.CONTENT_TYPE_MUSIC ||
+                    attrs.contentType == AudioAttributes.CONTENT_TYPE_MOVIE
+            val started = config.toString().contains("state:started")
+
+            started && isMediaUsage && isMusicOrMovie
+        }
+
+        if (!result && isMusicActive && list.isNotEmpty()) {
+            Log.d(
+                "MediaController",
+                "isMusicActive=true but no started media configs detected; treating as paused (configs=${list.size})"
+            )
+        }
+
+        return result
+    }
+
+    private fun maybeNotifyPlaybackStateChanged(now: Long, isPlayingMedia: Boolean) {
+        if (lastNotifiedIsMusicActive == isPlayingMedia) {
+            if (now - lastPlaybackStateNotifyAt < PLAYBACK_STATE_NOTIFY_DEBOUNCE_MS) {
+                return
+            }
+            lastPlaybackStateNotifyAt = now
+            return
+        }
+
+        if (now - lastSelfActionAt < SELF_ACTION_IGNORE_MS) {
+            return
+        }
+
+        lastPlaybackStateNotifyAt = now
+        Log.d(
+            "MediaController",
+            "Notifying playback state listener: isPlayingMedia=$isPlayingMedia (prev=$lastNotifiedIsMusicActive)"
+        )
+        lastNotifiedIsMusicActive = isPlayingMedia
+        playbackStateListener?.invoke(isPlayingMedia)
+    }
+
+    private fun updateLastKnownMusicActive(active: Boolean) {
+        lastKnownIsMusicActive = active
     }
 }

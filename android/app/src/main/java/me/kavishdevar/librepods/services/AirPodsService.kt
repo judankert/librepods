@@ -108,6 +108,7 @@ import me.kavishdevar.librepods.presentation.widgets.BatteryWidget
 import me.kavishdevar.librepods.presentation.widgets.NoiseControlWidget
 import me.kavishdevar.librepods.utils.GestureDetector
 import me.kavishdevar.librepods.utils.HeadTracking
+import me.kavishdevar.librepods.utils.AutoTransparencyController
 import me.kavishdevar.librepods.utils.MediaController
 import me.kavishdevar.librepods.utils.SystemApisUtils
 import me.kavishdevar.librepods.utils.SystemApisUtils.DEVICE_TYPE_UNTETHERED_HEADSET
@@ -222,6 +223,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
 
     private lateinit var sharedPreferencesLogs: SharedPreferences
     private lateinit var sharedPreferences: SharedPreferences
+    private lateinit var autoTransparencyController: AutoTransparencyController
     private val packetLogKey = "packet_log"
     private val _packetLogsFlow = MutableStateFlow<Set<String>>(emptySet())
     val packetLogsFlow: StateFlow<Set<String>> get() = _packetLogsFlow
@@ -380,6 +382,16 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
         initializeConfig()
 
         aacpManager = AACPManager()
+        autoTransparencyController = AutoTransparencyController(
+            sharedPreferences = sharedPreferences,
+            sendListeningMode = { mode ->
+                aacpManager.sendControlCommand(
+                    AACPManager.Companion.ControlCommandIdentifiers.LISTENING_MODE.value,
+                    mode
+                )
+            },
+            isListeningModeAvailable = ::isListeningModeAvailable
+        )
         initializeAACPManagerCallback()
 
         attManager = ATTManagerv2()
@@ -488,6 +500,19 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                 if (!contains("conversational_awareness_volume")) putInt(
                     "conversational_awareness_volume", 43
                 )
+                if (!contains(AutoTransparencyController.KEY_ENABLED)) putBoolean(
+                    AutoTransparencyController.KEY_ENABLED, false
+                )
+                if (!contains(AutoTransparencyController.KEY_PREFERRED_MODE)) putInt(
+                    AutoTransparencyController.KEY_PREFERRED_MODE,
+                    AutoTransparencyController.MODE_NOISE_CANCELLATION
+                )
+                if (!contains(AutoTransparencyController.KEY_LEARN_FROM_MANUAL_CHANGES)) putBoolean(
+                    AutoTransparencyController.KEY_LEARN_FROM_MANUAL_CHANGES, false
+                )
+                if (!contains(AutoTransparencyController.KEY_PREFERRED_MODE_INITIALIZED)) putBoolean(
+                    AutoTransparencyController.KEY_PREFERRED_MODE_INITIALIZED, false
+                )
 
                 if (!contains("qs_click_behavior")) putString("qs_click_behavior", "cycle")
                 if (!contains("name")) putString("name", "AirPods")
@@ -585,6 +610,10 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                 "settings", MODE_PRIVATE
             )
         )
+        MediaController.playbackStateListener = { isPlaying ->
+            autoTransparencyController.onPlaybackStateChanged(isPlaying)
+        }
+        autoTransparencyController.onPlaybackStateChanged(MediaController.getMusicActive())
 //        Log.d(TAG, "Initializing CrossDevice")
 //        CoroutineScope(Dispatchers.IO).launch {
 //            CrossDevice.init(this@AirPodsService)
@@ -917,6 +946,9 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                 } else if (conversationAwarenessNotification.status == 6.toByte() ||conversationAwarenessNotification.status == 8.toByte() || conversationAwarenessNotification.status == 9.toByte()) {
                     MediaController.stopSpeaking()
                 }
+                autoTransparencyController.onConversationalAwarenessChanged(
+                    conversationAwarenessNotification.status
+                )
 
                 Log.d(
                     "AirPodsParser",
@@ -931,6 +963,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                         ?.get(0) ?: 0x00.toByte()))
                     sendANCBroadcast()
                     updateNoiseControlWidget()
+                    autoTransparencyController.onListeningModeChanged(ancNotification.status)
                 }
             }
 
@@ -1488,6 +1521,10 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
 
             "conversational_awareness_volume" -> config.conversationalAwarenessVolume =
                 preferences.getInt(key, 43)
+
+            in AutoTransparencyController.SETTINGS_KEYS -> {
+                autoTransparencyController.onSettingsChanged(key)
+            }
 
             "qs_click_behavior" -> config.qsClickBehavior =
                 preferences.getString(key, "cycle") ?: "cycle"
@@ -2772,6 +2809,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                             })
 
                     setupStemActions()
+                    autoTransparencyController.onControlChannelReady()
 
                     while (socket.isConnected) {
                         try {
@@ -2957,6 +2995,22 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
         return ancNotification.status
     }
 
+    private fun isListeningModeAvailable(mode: Int): Boolean {
+        if (!AutoTransparencyController.isValidMode(mode)) return false
+
+        if (mode == AutoTransparencyController.MODE_OFF) {
+            val allowOffModeValue =
+                aacpManager.controlCommandStatusList.find {
+                    it.identifier == AACPManager.Companion.ControlCommandIdentifiers.ALLOW_OFF_OPTION
+                }
+
+            return allowOffModeValue?.value?.takeIf { it.isNotEmpty() }?.get(0) == 0x01.toByte() ||
+                sharedPreferences.getBoolean("off_listening_mode", true)
+        }
+
+        return true
+    }
+
     fun disconnectAudio(context: Context, device: BluetoothDevice?) {
         val bluetoothAdapter = context.getSystemService(BluetoothManager::class.java).adapter
         if (checkSelfPermission("android.permission.BLUETOOTH_PRIVILEGED") == PackageManager.PERMISSION_GRANTED) {
@@ -3110,6 +3164,10 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
         Log.d(TAG, "Service stopped is being destroyed for some reason!")
 
         sharedPreferences.unregisterOnSharedPreferenceChangeListener(this)
+        if (this::autoTransparencyController.isInitialized) {
+            autoTransparencyController.shutdown()
+        }
+        MediaController.playbackStateListener = null
 
         try {
             unregisterReceiver(bluetoothReceiver)

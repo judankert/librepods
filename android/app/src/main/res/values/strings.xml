@@ -39,6 +39,12 @@
     <string name="relative_conversational_awareness_volume_description">Reduces to a percentage of the current volume instead of the maximum volume.</string>
     <string name="conversational_awareness_pause_music">Pause Music</string>
     <string name="conversational_awareness_pause_music_description">When you start speaking, music will be paused.</string>
+    <string name="auto_transparency">Auto Transparency</string>
+    <string name="auto_transparency_description">Switches to Transparency when media pauses, then returns to your preferred listening mode when media plays.</string>
+    <string name="auto_transparency_preferred_mode">When Playing</string>
+    <string name="auto_transparency_learn_from_manual_changes">Learn from manual changes</string>
+    <string name="auto_transparency_learn_from_manual_changes_description">When media is playing, manual listening mode changes become the preferred mode.</string>
+    <string name="cancel">Cancel</string>
     <string name="appwidget_text">EXAMPLE</string>
     <string name="add_widget">Add widget</string>
     <string name="noise_control_widget_description">Control Noise Control Mode directly from your Home Screen.</string>
