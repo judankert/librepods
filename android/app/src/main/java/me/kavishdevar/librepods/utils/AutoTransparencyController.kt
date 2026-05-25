@@ -26,12 +26,25 @@ import android.util.Log
 import androidx.core.content.edit
 import me.kavishdevar.librepods.data.NoiseControlMode
 
-class AutoTransparencyController(
-    private val sharedPreferences: SharedPreferences,
+class AutoTransparencyController internal constructor(
+    private val settings: AutoTransparencySettings,
     private val sendListeningMode: (Int) -> Boolean,
-    private val isListeningModeAvailable: (Int) -> Boolean
+    private val isListeningModeAvailable: (Int) -> Boolean,
+    private val scheduler: AutoTransparencyScheduler,
+    private val logger: AutoTransparencyLogger
 ) {
-    private val handler = Handler(Looper.getMainLooper())
+    constructor(
+        sharedPreferences: SharedPreferences,
+        sendListeningMode: (Int) -> Boolean,
+        isListeningModeAvailable: (Int) -> Boolean
+    ) : this(
+        settings = SharedPreferencesAutoTransparencySettings(sharedPreferences),
+        sendListeningMode = sendListeningMode,
+        isListeningModeAvailable = isListeningModeAvailable,
+        scheduler = HandlerAutoTransparencyScheduler(),
+        logger = AndroidAutoTransparencyLogger
+    )
+
     private var enabled = false
     private var learnFromManualChanges = false
     private var preferredMode = MODE_NOISE_CANCELLATION
@@ -39,16 +52,11 @@ class AutoTransparencyController(
     private var playbackActive: Boolean? = null
     private var conversationalAwarenessActive = false
     private var pendingAutomatedMode: Int? = null
-    private var ignoreNextModeForLearning = false
-    private var lastTransitionAtMs: Long = 0L
     private var lastPlayingBecameTrueAtMs: Long? = null
-
-    private val pauseRunnable = Runnable {
-        applyModeForPlayback(isPlaying = false, reason = "pause_delay")
-    }
-    private val playRunnable = Runnable {
-        applyModeForPlayback(isPlaying = true, reason = "play_delay")
-    }
+    private var expectedAirPodsPauseUntilMs = 0L
+    private var expectedAirPodsPlayUntilMs = 0L
+    private var trackSkipSuppressionUntilMs = 0L
+    private var transportBaselineUntilMs = 0L
 
     init {
         loadSettings()
@@ -62,68 +70,96 @@ class AutoTransparencyController(
 
         if (!wasEnabled && enabled) {
             initializePreferredModeFromCurrentModeIfNeeded()
-            applyForCurrentPlayback(reason = "enabled", immediatePause = true)
+            applyForCurrentPlayback(reason = "enabled", immediatePause = true, force = false)
         } else if (wasEnabled && !enabled) {
-            handler.removeCallbacks(pauseRunnable)
-            handler.removeCallbacks(playRunnable)
+            cancelPlaybackTimers()
             pendingAutomatedMode = null
         } else if (enabled && key == KEY_PREFERRED_MODE) {
-            applyForCurrentPlayback(reason = "preferred_changed", immediatePause = true)
+            applyForCurrentPlayback(reason = "preferred_changed", immediatePause = true, force = false)
         }
+    }
+
+    fun onAirPodsPlayPausePressed(isPlaybackCurrentlyActive: Boolean) {
+        val now = scheduler.nowMs()
+        if (isPlaybackCurrentlyActive) {
+            expectedAirPodsPauseUntilMs = now + AIRPODS_INTENTIONAL_PAUSE_WINDOW_MS
+            expectedAirPodsPlayUntilMs = 0L
+            logger.d("Armed AirPods intentional pause window")
+        } else {
+            expectedAirPodsPlayUntilMs = now + AIRPODS_INTENTIONAL_PLAY_WINDOW_MS
+            expectedAirPodsPauseUntilMs = 0L
+            logger.d("Armed AirPods intentional play window")
+        }
+    }
+
+    fun onAirPodsTrackSkipPressed() {
+        val now = scheduler.nowMs()
+        trackSkipSuppressionUntilMs = now + AIRPODS_TRACK_SKIP_SUPPRESSION_MS
+        scheduler.cancel(PAUSE_TOKEN)
+        scheduler.cancel(TRACK_SKIP_TOKEN)
+        scheduler.postDelayed(TRACK_SKIP_TOKEN, AIRPODS_TRACK_SKIP_SUPPRESSION_MS) {
+            if (playbackActive == false && scheduler.nowMs() >= trackSkipSuppressionUntilMs) {
+                schedulePauseEnforce(reason = "track_skip_suppression_finished")
+            }
+        }
+        logger.d("Armed track-skip pause suppression")
     }
 
     fun onPlaybackStateChanged(isPlaying: Boolean) {
         val previousPlaybackActive = playbackActive
-        val now = SystemClock.uptimeMillis()
+        val now = scheduler.nowMs()
         playbackActive = isPlaying
-        if (!enabled || conversationalAwarenessActive) return
-        if (previousPlaybackActive == isPlaying) return
-
-        if (now - lastTransitionAtMs < TRANSITION_DEBOUNCE_MS) {
-            Log.d(TAG, "Playback transition debounced: $previousPlaybackActive -> $isPlaying")
-            if (isPlaying) {
-                lastPlayingBecameTrueAtMs = now
-                handler.removeCallbacks(pauseRunnable)
-                schedulePlayEnforce()
-            } else {
-                handler.removeCallbacks(playRunnable)
-            }
-            return
-        }
-        lastTransitionAtMs = now
 
         if (isPlaying) {
             lastPlayingBecameTrueAtMs = now
-            handler.removeCallbacks(pauseRunnable)
-            schedulePlayEnforce()
         } else {
             lastPlayingBecameTrueAtMs = null
-            handler.removeCallbacks(playRunnable)
-            handler.removeCallbacks(pauseRunnable)
-            handler.postDelayed(pauseRunnable, PAUSE_GRACE_MS)
         }
+
+        if (!enabled || conversationalAwarenessActive) return
+        if (previousPlaybackActive == isPlaying) return
+
+        if (isPlaying) {
+            scheduler.cancel(PAUSE_TOKEN)
+            scheduler.cancel(TRACK_SKIP_TOKEN)
+            schedulePlayEnforce(reason = "playback_started")
+            return
+        }
+
+        scheduler.cancel(PLAY_TOKEN)
+
+        if (now <= expectedAirPodsPauseUntilMs) {
+            expectedAirPodsPauseUntilMs = 0L
+            applyModeForPlayback(isPlaying = false, reason = "airpods_intentional_pause", force = false)
+            return
+        }
+
+        if (now <= trackSkipSuppressionUntilMs) {
+            logger.d("Suppressing pause enforcement during track skip")
+            scheduler.cancel(PAUSE_TOKEN)
+            scheduler.cancel(TRACK_SKIP_TOKEN)
+            scheduler.postDelayed(TRACK_SKIP_TOKEN, trackSkipSuppressionUntilMs - now) {
+                if (playbackActive == false && scheduler.nowMs() >= trackSkipSuppressionUntilMs) {
+                    schedulePauseEnforce(reason = "track_skip_suppression_finished")
+                }
+            }
+            return
+        }
+
+        schedulePauseEnforce(reason = "playback_paused")
     }
 
     fun onListeningModeChanged(mode: Int) {
         if (!isValidMode(mode)) return
 
         currentMode = mode
-        if (ignoreNextModeForLearning) {
-            ignoreNextModeForLearning = false
-            return
-        }
 
         if (pendingAutomatedMode == mode) {
             pendingAutomatedMode = null
             return
         }
 
-        if (
-            enabled &&
-            learnFromManualChanges &&
-            playbackActive == true &&
-            !conversationalAwarenessActive
-        ) {
+        if (canLearnMode(mode)) {
             learnPreferredMode(mode)
         }
     }
@@ -139,73 +175,90 @@ class AutoTransparencyController(
         if (!enabled) return
 
         if (conversationalAwarenessActive) {
-            handler.removeCallbacks(pauseRunnable)
-            handler.removeCallbacks(playRunnable)
+            cancelPlaybackTimers()
             return
         }
 
         if (wasActive) {
-            applyForCurrentPlayback(reason = "conversational_awareness_finished", immediatePause = true)
+            applyForCurrentPlayback(
+                reason = "conversational_awareness_finished",
+                immediatePause = true,
+                force = false
+            )
         }
     }
 
-    fun onControlChannelReady() {
-        ignoreNextModeForLearning = true
-        applyForCurrentPlayback(reason = "control_channel_ready", immediatePause = true)
+    fun onControlChannelReady(isPlaying: Boolean? = playbackActive) {
+        val now = scheduler.nowMs()
+        transportBaselineUntilMs = now + TRANSPORT_BASELINE_WINDOW_MS
+        if (isPlaying != null) {
+            playbackActive = isPlaying
+            if (isPlaying) {
+                lastPlayingBecameTrueAtMs = now
+            }
+        }
+
+        cancelPlaybackTimers()
+        applyForCurrentPlayback(reason = "control_channel_ready", immediatePause = true, force = true)
+
+        scheduler.cancel(TRANSPORT_READY_TOKEN)
+        scheduler.postDelayed(TRANSPORT_READY_TOKEN, TRANSPORT_BASELINE_WINDOW_MS) {
+            applyForCurrentPlayback(
+                reason = "control_channel_ready_baseline",
+                immediatePause = true,
+                force = true
+            )
+        }
     }
 
     fun shutdown() {
-        handler.removeCallbacks(pauseRunnable)
-        handler.removeCallbacks(playRunnable)
+        cancelPlaybackTimers()
+        scheduler.cancel(TRACK_SKIP_TOKEN)
+        scheduler.cancel(TRANSPORT_READY_TOKEN)
         pendingAutomatedMode = null
     }
 
     private fun loadSettings() {
-        enabled = sharedPreferences.getBoolean(KEY_ENABLED, false)
-        learnFromManualChanges = sharedPreferences.getBoolean(KEY_LEARN_FROM_MANUAL_CHANGES, false)
-        preferredMode = sharedPreferences.getInt(KEY_PREFERRED_MODE, MODE_NOISE_CANCELLATION)
+        enabled = settings.enabled
+        learnFromManualChanges = settings.learnFromManualChanges
+        preferredMode = settings.preferredMode
             .takeIf(::isValidMode)
             ?: MODE_NOISE_CANCELLATION
     }
 
     private fun initializePreferredModeFromCurrentModeIfNeeded() {
-        if (sharedPreferences.getBoolean(KEY_PREFERRED_MODE_INITIALIZED, false)) return
+        if (settings.preferredModeInitialized) return
         if (playbackActive != true) return
 
         currentMode?.takeIf(::isValidMode)?.let { mode ->
             preferredMode = mode
-            sharedPreferences.edit {
-                putInt(KEY_PREFERRED_MODE, mode)
-                putBoolean(KEY_PREFERRED_MODE_INITIALIZED, true)
-            }
-            Log.d(TAG, "Initialized preferred mode from current mode: $mode")
+            settings.setPreferredMode(mode)
+            logger.d("Initialized preferred mode from current mode: $mode")
         }
     }
 
-    private fun applyForCurrentPlayback(reason: String, immediatePause: Boolean) {
+    private fun applyForCurrentPlayback(reason: String, immediatePause: Boolean, force: Boolean) {
         if (!enabled || conversationalAwarenessActive) return
 
-        when (val isPlaying = playbackActive) {
-            true -> applyModeForPlayback(isPlaying = true, reason = reason)
+        when (playbackActive) {
+            true -> {
+                scheduler.cancel(PAUSE_TOKEN)
+                applyModeForPlayback(isPlaying = true, reason = reason, force = force)
+            }
             false -> {
-                handler.removeCallbacks(pauseRunnable)
+                scheduler.cancel(PLAY_TOKEN)
                 if (immediatePause) {
-                    applyModeForPlayback(isPlaying = false, reason = reason)
+                    applyModeForPlayback(isPlaying = false, reason = reason, force = force)
                 } else {
-                    handler.postDelayed(pauseRunnable, PAUSE_GRACE_MS)
+                    schedulePauseEnforce(reason = reason)
                 }
             }
             null -> Unit
         }
     }
 
-    private fun applyModeForPlayback(isPlaying: Boolean, reason: String) {
+    private fun applyModeForPlayback(isPlaying: Boolean, reason: String, force: Boolean) {
         if (!enabled || conversationalAwarenessActive) return
-        if (isPlaying && !hasStablePlaybackForPreferredMode()) {
-            Log.d(TAG, "Delaying preferred-mode enforcement until playback is stable: $reason")
-            schedulePlayEnforce()
-            return
-        }
 
         val targetMode = if (isPlaying) {
             resolvePreferredMode()
@@ -213,14 +266,32 @@ class AutoTransparencyController(
             resolvePausedMode()
         } ?: return
 
-        if (currentMode == targetMode) return
+        if (!force && currentMode == targetMode) return
 
-        Log.d(TAG, "Applying listening mode $targetMode for $reason")
+        logger.d("Applying listening mode $targetMode for $reason")
         if (sendListeningMode(targetMode)) {
             pendingAutomatedMode = targetMode
         } else {
             pendingAutomatedMode = null
-            Log.w(TAG, "Failed to send listening mode $targetMode for $reason")
+            logger.w("Failed to send listening mode $targetMode for $reason")
+        }
+    }
+
+    private fun schedulePauseEnforce(reason: String) {
+        scheduler.cancel(PAUSE_TOKEN)
+        scheduler.postDelayed(PAUSE_TOKEN, AMBIGUOUS_PAUSE_GRACE_MS) {
+            if (playbackActive == false && scheduler.nowMs() >= trackSkipSuppressionUntilMs) {
+                applyModeForPlayback(isPlaying = false, reason = "${reason}_delay", force = false)
+            }
+        }
+    }
+
+    private fun schedulePlayEnforce(reason: String) {
+        scheduler.cancel(PLAY_TOKEN)
+        scheduler.postDelayed(PLAY_TOKEN, PLAY_ENFORCE_DELAY_MS) {
+            if (playbackActive == true) {
+                applyModeForPlayback(isPlaying = true, reason = "${reason}_delay", force = false)
+            }
         }
     }
 
@@ -244,32 +315,46 @@ class AutoTransparencyController(
         ).firstOrNull(isListeningModeAvailable)
     }
 
+    private fun canLearnMode(mode: Int): Boolean {
+        if (!enabled || !learnFromManualChanges) return false
+        if (playbackActive != true || conversationalAwarenessActive) return false
+        if (!isListeningModeAvailable(mode)) return false
+
+        val now = scheduler.nowMs()
+        if (now < transportBaselineUntilMs) return false
+        if (now < trackSkipSuppressionUntilMs) return false
+
+        val playingSince = lastPlayingBecameTrueAtMs ?: return false
+        return now - playingSince >= LEARN_STABLE_PLAYBACK_MS
+    }
+
     private fun learnPreferredMode(mode: Int) {
         if (mode == preferredMode) return
 
         preferredMode = mode
-        sharedPreferences.edit {
-            putInt(KEY_PREFERRED_MODE, mode)
-            putBoolean(KEY_PREFERRED_MODE_INITIALIZED, true)
-        }
-        Log.d(TAG, "Learned preferred listening mode: $mode")
+        settings.setPreferredMode(mode)
+        logger.d("Learned preferred listening mode: $mode")
     }
 
-    private fun schedulePlayEnforce() {
-        handler.removeCallbacks(playRunnable)
-        handler.postDelayed(playRunnable, PLAY_ENFORCE_DELAY_MS)
-    }
-
-    private fun hasStablePlaybackForPreferredMode(): Boolean {
-        val playingSince = lastPlayingBecameTrueAtMs ?: return true
-        return SystemClock.uptimeMillis() - playingSince >= PLAY_ENFORCE_DELAY_MS
+    private fun cancelPlaybackTimers() {
+        scheduler.cancel(PAUSE_TOKEN)
+        scheduler.cancel(PLAY_TOKEN)
     }
 
     companion object {
-        private const val TAG = "AutoTransparency"
-        private const val PAUSE_GRACE_MS = 2_000L
-        private const val PLAY_ENFORCE_DELAY_MS = 120L
-        private const val TRANSITION_DEBOUNCE_MS = 200L
+        internal const val TAG = "AutoTransparency"
+        internal const val AMBIGUOUS_PAUSE_GRACE_MS = 500L
+        internal const val PLAY_ENFORCE_DELAY_MS = 120L
+        internal const val AIRPODS_INTENTIONAL_PAUSE_WINDOW_MS = 1_000L
+        internal const val AIRPODS_INTENTIONAL_PLAY_WINDOW_MS = 1_000L
+        internal const val AIRPODS_TRACK_SKIP_SUPPRESSION_MS = 1_500L
+        internal const val TRANSPORT_BASELINE_WINDOW_MS = 3_000L
+        internal const val LEARN_STABLE_PLAYBACK_MS = 500L
+
+        private val PAUSE_TOKEN = Any()
+        private val PLAY_TOKEN = Any()
+        private val TRACK_SKIP_TOKEN = Any()
+        private val TRANSPORT_READY_TOKEN = Any()
 
         const val KEY_ENABLED = "auto_transparency_enabled"
         const val KEY_PREFERRED_MODE = "auto_transparency_preferred_mode"
@@ -290,5 +375,84 @@ class AutoTransparencyController(
         fun isValidMode(mode: Int): Boolean {
             return mode in MODE_OFF..MODE_ADAPTIVE
         }
+    }
+}
+
+internal interface AutoTransparencySettings {
+    val enabled: Boolean
+    val preferredMode: Int
+    val learnFromManualChanges: Boolean
+    val preferredModeInitialized: Boolean
+    fun setPreferredMode(mode: Int)
+}
+
+private class SharedPreferencesAutoTransparencySettings(
+    private val sharedPreferences: SharedPreferences
+) : AutoTransparencySettings {
+    override val enabled: Boolean
+        get() = sharedPreferences.getBoolean(AutoTransparencyController.KEY_ENABLED, false)
+    override val preferredMode: Int
+        get() = sharedPreferences.getInt(
+            AutoTransparencyController.KEY_PREFERRED_MODE,
+            AutoTransparencyController.MODE_NOISE_CANCELLATION
+        )
+    override val learnFromManualChanges: Boolean
+        get() = sharedPreferences.getBoolean(
+            AutoTransparencyController.KEY_LEARN_FROM_MANUAL_CHANGES,
+            false
+        )
+    override val preferredModeInitialized: Boolean
+        get() = sharedPreferences.getBoolean(
+            AutoTransparencyController.KEY_PREFERRED_MODE_INITIALIZED,
+            false
+        )
+
+    override fun setPreferredMode(mode: Int) {
+        sharedPreferences.edit {
+            putInt(AutoTransparencyController.KEY_PREFERRED_MODE, mode)
+            putBoolean(AutoTransparencyController.KEY_PREFERRED_MODE_INITIALIZED, true)
+        }
+    }
+}
+
+internal interface AutoTransparencyScheduler {
+    fun nowMs(): Long
+    fun postDelayed(token: Any, delayMs: Long, block: () -> Unit)
+    fun cancel(token: Any)
+}
+
+private class HandlerAutoTransparencyScheduler : AutoTransparencyScheduler {
+    private val handler = Handler(Looper.getMainLooper())
+    private val callbacks = mutableMapOf<Any, Runnable>()
+
+    override fun nowMs(): Long = SystemClock.uptimeMillis()
+
+    override fun postDelayed(token: Any, delayMs: Long, block: () -> Unit) {
+        cancel(token)
+        val runnable = Runnable {
+            callbacks.remove(token)
+            block()
+        }
+        callbacks[token] = runnable
+        handler.postDelayed(runnable, delayMs.coerceAtLeast(0L))
+    }
+
+    override fun cancel(token: Any) {
+        callbacks.remove(token)?.let(handler::removeCallbacks)
+    }
+}
+
+internal interface AutoTransparencyLogger {
+    fun d(message: String)
+    fun w(message: String)
+}
+
+private object AndroidAutoTransparencyLogger : AutoTransparencyLogger {
+    override fun d(message: String) {
+        Log.d(AutoTransparencyController.TAG, message)
+    }
+
+    override fun w(message: String) {
+        Log.w(AutoTransparencyController.TAG, message)
     }
 }

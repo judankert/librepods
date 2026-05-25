@@ -121,14 +121,22 @@ fun AppSettingsScreen(
     val descriptionFocusRequester = remember { FocusRequester() }
     val showAutoTransparencyModeDialog = remember { mutableStateOf(false) }
 
-    val autoTransparencyModeOptions = listOf(
+    val autoTransparencyModeOptions = buildList {
+        add(AutoTransparencyController.MODE_NOISE_CANCELLATION to stringResource(R.string.noise_cancellation))
+        add(AutoTransparencyController.MODE_ADAPTIVE to stringResource(R.string.adaptive))
+        add(AutoTransparencyController.MODE_TRANSPARENCY to stringResource(R.string.transparency))
+        if (state.autoTransparencyOffModeAvailable) {
+            add(AutoTransparencyController.MODE_OFF to stringResource(R.string.off))
+        }
+    }
+    val autoTransparencyModeLabels = listOf(
         AutoTransparencyController.MODE_NOISE_CANCELLATION to stringResource(R.string.noise_cancellation),
         AutoTransparencyController.MODE_ADAPTIVE to stringResource(R.string.adaptive),
         AutoTransparencyController.MODE_TRANSPARENCY to stringResource(R.string.transparency),
         AutoTransparencyController.MODE_OFF to stringResource(R.string.off)
     )
     val selectedAutoTransparencyModeLabel =
-        autoTransparencyModeOptions.firstOrNull { it.first == state.autoTransparencyPreferredMode }?.second
+        autoTransparencyModeLabels.firstOrNull { it.first == state.autoTransparencyPreferredMode }?.second
             ?: stringResource(R.string.noise_cancellation)
 
     if (showAutoTransparencyModeDialog.value) {

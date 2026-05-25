@@ -411,10 +411,6 @@ object MediaController {
             return
         }
 
-        if (now - lastSelfActionAt < SELF_ACTION_IGNORE_MS) {
-            return
-        }
-
         lastPlaybackStateNotifyAt = now
         Log.d(
             "MediaController",

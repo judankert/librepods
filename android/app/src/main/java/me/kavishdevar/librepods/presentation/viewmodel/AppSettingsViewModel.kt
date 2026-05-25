@@ -24,6 +24,7 @@ data class AppSettingsUiState(
     val autoTransparencyEnabled: Boolean = false,
     val autoTransparencyPreferredMode: Int = AutoTransparencyController.MODE_NOISE_CANCELLATION,
     val autoTransparencyLearnFromManualChanges: Boolean = false,
+    val autoTransparencyOffModeAvailable: Boolean = false,
     val takeoverWhenDisconnected: Boolean = false,
     val takeoverWhenIdle: Boolean = false,
     val takeoverWhenMusic: Boolean = false,
@@ -75,6 +76,11 @@ class AppSettingsViewModel(application: Application) : AndroidViewModel(applicat
             AutoTransparencyController.KEY_LEARN_FROM_MANUAL_CHANGES -> {
                 _uiState.update {
                     it.copy(autoTransparencyLearnFromManualChanges = sharedPref.getBoolean(key, false))
+                }
+            }
+            "off_listening_mode" -> {
+                _uiState.update {
+                    it.copy(autoTransparencyOffModeAvailable = sharedPref.getBoolean(key, false))
                 }
             }
         }
@@ -174,6 +180,7 @@ class AppSettingsViewModel(application: Application) : AndroidViewModel(applicat
                     AutoTransparencyController.KEY_LEARN_FROM_MANUAL_CHANGES,
                     false
                 ),
+                autoTransparencyOffModeAvailable = sharedPreferences.getBoolean("off_listening_mode", false),
                 takeoverWhenDisconnected = sharedPreferences.getBoolean("takeover_when_disconnected", false),
                 takeoverWhenIdle = sharedPreferences.getBoolean("takeover_when_idle", false),
                 takeoverWhenMusic = sharedPreferences.getBoolean("takeover_when_music", false),

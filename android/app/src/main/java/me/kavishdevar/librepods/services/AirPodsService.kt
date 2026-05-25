@@ -1237,9 +1237,20 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                 )
             }
 
-            StemAction.PLAY_PAUSE -> MediaController.sendPlayPause()
-            StemAction.PREVIOUS_TRACK -> MediaController.sendPreviousTrack()
-            StemAction.NEXT_TRACK -> MediaController.sendNextTrack()
+            StemAction.PLAY_PAUSE -> {
+                autoTransparencyController.onAirPodsPlayPausePressed(
+                    getCurrentPlaybackActiveForAutoTransparency()
+                )
+                MediaController.sendPlayPause()
+            }
+            StemAction.PREVIOUS_TRACK -> {
+                autoTransparencyController.onAirPodsTrackSkipPressed()
+                MediaController.sendPreviousTrack()
+            }
+            StemAction.NEXT_TRACK -> {
+                autoTransparencyController.onAirPodsTrackSkipPressed()
+                MediaController.sendNextTrack()
+            }
             StemAction.DIGITAL_ASSISTANT -> {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     val intent = Intent(Intent.ACTION_VOICE_COMMAND).apply {
@@ -2809,7 +2820,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                             })
 
                     setupStemActions()
-                    autoTransparencyController.onControlChannelReady()
+                    autoTransparencyController.onControlChannelReady(getCurrentPlaybackActiveForAutoTransparency())
 
                     while (socket.isConnected) {
                         try {
@@ -2995,6 +3006,10 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
         return ancNotification.status
     }
 
+    private fun getCurrentPlaybackActiveForAutoTransparency(): Boolean {
+        return MediaController.getLastKnownMusicActive() ?: MediaController.getMusicActive()
+    }
+
     private fun isListeningModeAvailable(mode: Int): Boolean {
         if (!AutoTransparencyController.isValidMode(mode)) return false
 
@@ -3005,7 +3020,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                 }
 
             return allowOffModeValue?.value?.takeIf { it.isNotEmpty() }?.get(0) == 0x01.toByte() ||
-                sharedPreferences.getBoolean("off_listening_mode", true)
+                sharedPreferences.getBoolean("off_listening_mode", false)
         }
 
         return true
