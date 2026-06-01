@@ -67,6 +67,7 @@ class AutoTransparencyController internal constructor(
 
         val wasEnabled = enabled
         loadSettings()
+        logger.d("[DEBUG-ATCA] settings changed key=$key wasEnabled=$wasEnabled ${debugState()}")
 
         if (!wasEnabled && enabled) {
             initializePreferredModeFromCurrentModeIfNeeded()
@@ -81,6 +82,7 @@ class AutoTransparencyController internal constructor(
 
     fun onAirPodsPlayPausePressed(isPlaybackCurrentlyActive: Boolean) {
         val now = scheduler.nowMs()
+        logger.d("[DEBUG-ATCA] airpods play/pause pressed active=$isPlaybackCurrentlyActive now=$now ${debugState()}")
         if (isPlaybackCurrentlyActive) {
             expectedAirPodsPauseUntilMs = now + AIRPODS_INTENTIONAL_PAUSE_WINDOW_MS
             expectedAirPodsPlayUntilMs = 0L
@@ -94,6 +96,7 @@ class AutoTransparencyController internal constructor(
 
     fun onAirPodsTrackSkipPressed() {
         val now = scheduler.nowMs()
+        logger.d("[DEBUG-ATCA] airpods track skip pressed now=$now ${debugState()}")
         trackSkipSuppressionUntilMs = now + AIRPODS_TRACK_SKIP_SUPPRESSION_MS
         scheduler.cancel(PAUSE_TOKEN)
         scheduler.cancel(TRACK_SKIP_TOKEN)
@@ -109,6 +112,10 @@ class AutoTransparencyController internal constructor(
         val previousPlaybackActive = playbackActive
         val now = scheduler.nowMs()
         playbackActive = isPlaying
+        logger.d(
+            "[DEBUG-ATCA] playback changed prev=$previousPlaybackActive new=$isPlaying now=$now " +
+                "enabled=$enabled ca=$conversationalAwarenessActive ${debugState()}"
+        )
 
         if (isPlaying) {
             lastPlayingBecameTrueAtMs = now
@@ -116,8 +123,14 @@ class AutoTransparencyController internal constructor(
             lastPlayingBecameTrueAtMs = null
         }
 
-        if (!enabled || conversationalAwarenessActive) return
-        if (previousPlaybackActive == isPlaying) return
+        if (!enabled || conversationalAwarenessActive) {
+            logger.d("[DEBUG-ATCA] playback policy skipped enabled=$enabled ca=$conversationalAwarenessActive ${debugState()}")
+            return
+        }
+        if (previousPlaybackActive == isPlaying) {
+            logger.d("[DEBUG-ATCA] playback duplicate ignored isPlaying=$isPlaying ${debugState()}")
+            return
+        }
 
         if (isPlaying) {
             scheduler.cancel(PAUSE_TOKEN)
@@ -153,9 +166,11 @@ class AutoTransparencyController internal constructor(
         if (!isValidMode(mode)) return
 
         currentMode = mode
+        logger.d("[DEBUG-ATCA] listening mode changed mode=$mode pendingAuto=$pendingAutomatedMode ${debugState()}")
 
         if (pendingAutomatedMode == mode) {
             pendingAutomatedMode = null
+            logger.d("[DEBUG-ATCA] listening mode echo consumed mode=$mode ${debugState()}")
             return
         }
 
@@ -171,11 +186,19 @@ class AutoTransparencyController internal constructor(
             6.toByte(), 8.toByte(), 9.toByte(), 0.toByte() -> false
             else -> conversationalAwarenessActive
         }
+        logger.d(
+            "[DEBUG-ATCA] CA status=$status wasActive=$wasActive nowActive=$conversationalAwarenessActive " +
+                "${debugState()}"
+        )
 
-        if (!enabled) return
+        if (!enabled) {
+            logger.d("[DEBUG-ATCA] CA policy skipped because disabled status=$status")
+            return
+        }
 
         if (conversationalAwarenessActive) {
             cancelPlaybackTimers()
+            logger.d("[DEBUG-ATCA] CA active -> canceled playback timers status=$status ${debugState()}")
             return
         }
 
@@ -188,9 +211,35 @@ class AutoTransparencyController internal constructor(
         }
     }
 
+    fun onPlaybackResumedDuringConversationalAwareness(): Boolean {
+        if (!enabled) {
+            logger.d("[DEBUG-ATCA] user play CA override skipped because disabled ${debugState()}")
+            return false
+        }
+
+        if (!conversationalAwarenessActive) {
+            logger.d("[DEBUG-ATCA] user play CA override skipped because CA inactive ${debugState()}")
+            return false
+        }
+
+        val now = scheduler.nowMs()
+        playbackActive = true
+        lastPlayingBecameTrueAtMs = now
+        conversationalAwarenessActive = false
+        cancelPlaybackTimers()
+        logger.d("[DEBUG-ATCA] user play CA override forcing local CA end now=$now ${debugState()}")
+        applyForCurrentPlayback(
+            reason = "user_play_during_conversation_awareness",
+            immediatePause = true,
+            force = true
+        )
+        return true
+    }
+
     fun onControlChannelReady(isPlaying: Boolean? = playbackActive) {
         val now = scheduler.nowMs()
         transportBaselineUntilMs = now + TRANSPORT_BASELINE_WINDOW_MS
+        logger.d("[DEBUG-ATCA] control channel ready inputPlaying=$isPlaying now=$now ${debugState()}")
         if (isPlaying != null) {
             playbackActive = isPlaying
             if (isPlaying) {
@@ -238,7 +287,17 @@ class AutoTransparencyController internal constructor(
     }
 
     private fun applyForCurrentPlayback(reason: String, immediatePause: Boolean, force: Boolean) {
-        if (!enabled || conversationalAwarenessActive) return
+        if (!enabled || conversationalAwarenessActive) {
+            logger.d(
+                "[DEBUG-ATCA] apply current skipped reason=$reason immediatePause=$immediatePause force=$force " +
+                    "enabled=$enabled ca=$conversationalAwarenessActive ${debugState()}"
+            )
+            return
+        }
+        logger.d(
+            "[DEBUG-ATCA] apply current reason=$reason immediatePause=$immediatePause force=$force " +
+                "${debugState()}"
+        )
 
         when (playbackActive) {
             true -> {
@@ -258,15 +317,29 @@ class AutoTransparencyController internal constructor(
     }
 
     private fun applyModeForPlayback(isPlaying: Boolean, reason: String, force: Boolean) {
-        if (!enabled || conversationalAwarenessActive) return
+        if (!enabled || conversationalAwarenessActive) {
+            logger.d(
+                "[DEBUG-ATCA] apply mode skipped reason=$reason isPlaying=$isPlaying force=$force " +
+                    "enabled=$enabled ca=$conversationalAwarenessActive ${debugState()}"
+            )
+            return
+        }
 
         val targetMode = if (isPlaying) {
             resolvePreferredMode()
         } else {
             resolvePausedMode()
-        } ?: return
+        }
+        logger.d(
+            "[DEBUG-ATCA] apply mode reason=$reason isPlaying=$isPlaying force=$force " +
+                "target=$targetMode current=$currentMode ${debugState()}"
+        )
+        if (targetMode == null) return
 
-        if (!force && currentMode == targetMode) return
+        if (!force && currentMode == targetMode) {
+            logger.d("[DEBUG-ATCA] apply mode no-op target already current reason=$reason target=$targetMode")
+            return
+        }
 
         logger.d("Applying listening mode $targetMode for $reason")
         if (sendListeningMode(targetMode)) {
@@ -279,18 +352,26 @@ class AutoTransparencyController internal constructor(
 
     private fun schedulePauseEnforce(reason: String) {
         scheduler.cancel(PAUSE_TOKEN)
+        logger.d("[DEBUG-ATCA] schedule pause enforce reason=$reason delay=$AMBIGUOUS_PAUSE_GRACE_MS ${debugState()}")
         scheduler.postDelayed(PAUSE_TOKEN, AMBIGUOUS_PAUSE_GRACE_MS) {
+            logger.d("[DEBUG-ATCA] pause enforce fired reason=$reason ${debugState()}")
             if (playbackActive == false && scheduler.nowMs() >= trackSkipSuppressionUntilMs) {
                 applyModeForPlayback(isPlaying = false, reason = "${reason}_delay", force = false)
+            } else {
+                logger.d("[DEBUG-ATCA] pause enforce skipped reason=$reason ${debugState()}")
             }
         }
     }
 
     private fun schedulePlayEnforce(reason: String) {
         scheduler.cancel(PLAY_TOKEN)
+        logger.d("[DEBUG-ATCA] schedule play enforce reason=$reason delay=$PLAY_ENFORCE_DELAY_MS ${debugState()}")
         scheduler.postDelayed(PLAY_TOKEN, PLAY_ENFORCE_DELAY_MS) {
+            logger.d("[DEBUG-ATCA] play enforce fired reason=$reason ${debugState()}")
             if (playbackActive == true) {
                 applyModeForPlayback(isPlaying = true, reason = "${reason}_delay", force = false)
+            } else {
+                logger.d("[DEBUG-ATCA] play enforce skipped reason=$reason ${debugState()}")
             }
         }
     }
@@ -339,6 +420,15 @@ class AutoTransparencyController internal constructor(
     private fun cancelPlaybackTimers() {
         scheduler.cancel(PAUSE_TOKEN)
         scheduler.cancel(PLAY_TOKEN)
+    }
+
+    private fun debugState(): String {
+        val now = scheduler.nowMs()
+        return "state{enabled=$enabled learn=$learnFromManualChanges preferred=$preferredMode current=$currentMode " +
+            "playing=$playbackActive ca=$conversationalAwarenessActive pendingAuto=$pendingAutomatedMode " +
+            "playingSince=$lastPlayingBecameTrueAtMs expectedPauseUntil=$expectedAirPodsPauseUntilMs " +
+            "expectedPlayUntil=$expectedAirPodsPlayUntilMs trackSkipUntil=$trackSkipSuppressionUntilMs " +
+            "transportUntil=$transportBaselineUntilMs now=$now}"
     }
 
     companion object {

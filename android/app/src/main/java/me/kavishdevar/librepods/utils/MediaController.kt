@@ -110,6 +110,12 @@ object MediaController {
             Log.d("MediaController", "Playback config changed, iPausedTheMedia: $iPausedTheMedia, isActive: $isActive, pausedForOtherDevice: $pausedForOtherDevice, lastKnownIsMusicActive: $lastKnownIsMusicActive")
 
             val isLikelyPlayingMedia = isLikelyPlayingMedia(configs, isActive)
+            Log.d(
+                "MediaController",
+                "[DEBUG-ATCA] playback config now=$now isMusicActive=$isActive likelyPlaying=$isLikelyPlayingMedia " +
+                    "configs=${configs?.size ?: 0} lastNotified=$lastNotifiedIsMusicActive " +
+                    "lastKnown=$lastKnownIsMusicActive selfActionAge=${now - lastSelfActionAt}ms"
+            )
             maybeNotifyPlaybackStateChanged(now, isLikelyPlayingMedia)
 
             if (!isActive && lastPlayWithReplay && now - lastPlayTime < 2500L) {
@@ -346,11 +352,11 @@ object MediaController {
     }
 
     @Synchronized
-    fun stopSpeaking() {
-        Log.d("MediaController", "Stopping speaking, initialVolume: $initialVolume")
+    fun stopSpeaking(resumePlayback: Boolean = true) {
+        Log.d("MediaController", "Stopping speaking, initialVolume: $initialVolume, resumePlayback: $resumePlayback")
         if (initialVolume != null) {
             smoothVolumeTransition(audioManager.getStreamVolume(AudioManager.STREAM_MUSIC), initialVolume!!)
-            if (conversationalAwarenessPauseMusic) {
+            if (conversationalAwarenessPauseMusic && resumePlayback) {
                 sendPlay()
             }
             initialVolume = null
@@ -405,16 +411,26 @@ object MediaController {
     private fun maybeNotifyPlaybackStateChanged(now: Long, isPlayingMedia: Boolean) {
         if (lastNotifiedIsMusicActive == isPlayingMedia) {
             if (now - lastPlaybackStateNotifyAt < PLAYBACK_STATE_NOTIFY_DEBOUNCE_MS) {
+                Log.d(
+                    "MediaController",
+                    "[DEBUG-ATCA] playback notify suppressed duplicate isPlaying=$isPlayingMedia " +
+                        "age=${now - lastPlaybackStateNotifyAt}ms"
+                )
                 return
             }
             lastPlaybackStateNotifyAt = now
+            Log.d(
+                "MediaController",
+                "[DEBUG-ATCA] playback duplicate heartbeat isPlaying=$isPlayingMedia"
+            )
             return
         }
 
         lastPlaybackStateNotifyAt = now
         Log.d(
             "MediaController",
-            "Notifying playback state listener: isPlayingMedia=$isPlayingMedia (prev=$lastNotifiedIsMusicActive)"
+            "[DEBUG-ATCA] Notifying playback state listener: isPlayingMedia=$isPlayingMedia " +
+                "(prev=$lastNotifiedIsMusicActive)"
         )
         lastNotifiedIsMusicActive = isPlayingMedia
         playbackStateListener?.invoke(isPlayingMedia)

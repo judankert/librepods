@@ -611,9 +611,28 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
             )
         )
         MediaController.playbackStateListener = { isPlaying ->
+            Log.d(
+                TAG,
+                "[DEBUG-ATCA] MediaController playback listener isPlaying=$isPlaying " +
+                    "lastKnown=${MediaController.getLastKnownMusicActive()} musicActive=${MediaController.getMusicActive()} " +
+                    "caStatus=${conversationAwarenessNotification.status} currentAnc=${ancNotification.status}"
+            )
+            if (isPlaying) {
+                val forcedCaEnd = autoTransparencyController.onPlaybackResumedDuringConversationalAwareness()
+                Log.d(
+                    TAG,
+                    "[DEBUG-ATCA] user play CA override checked forced=$forcedCaEnd " +
+                        "caStatus=${conversationAwarenessNotification.status} currentAnc=${ancNotification.status}"
+                )
+                if (forcedCaEnd) {
+                    MediaController.stopSpeaking(resumePlayback = false)
+                }
+            }
             autoTransparencyController.onPlaybackStateChanged(isPlaying)
         }
-        autoTransparencyController.onPlaybackStateChanged(MediaController.getMusicActive())
+        val initialPlaybackActive = MediaController.getMusicActive()
+        Log.d(TAG, "[DEBUG-ATCA] AutoTransparency initial playback seed isPlaying=$initialPlaybackActive")
+        autoTransparencyController.onPlaybackStateChanged(initialPlaybackActive)
 //        Log.d(TAG, "Initializing CrossDevice")
 //        CoroutineScope(Dispatchers.IO).launch {
 //            CrossDevice.init(this@AirPodsService)
@@ -935,24 +954,33 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
 
             override fun onConversationAwarenessReceived(conversationAwareness: ByteArray) {
                 conversationAwarenessNotification.setData(conversationAwareness)
+                val caStatus = conversationAwarenessNotification.status
+                Log.d(
+                    TAG,
+                    "[DEBUG-ATCA] CA packet status=$caStatus " +
+                        "musicActive=${MediaController.getMusicActive()} lastKnown=${MediaController.getLastKnownMusicActive()} " +
+                        "anc=${ancNotification.status}"
+                )
                 sendBroadcast(Intent(AirPodsNotifications.CA_DATA).apply {
-                    putExtra("data", conversationAwarenessNotification.status)
+                    putExtra("data", caStatus)
                 }.apply {
                     setPackage(packageName)
                 })
 
-                if (conversationAwarenessNotification.status == 1.toByte() || conversationAwarenessNotification.status == 2.toByte()) {
+                if (caStatus == 1.toByte() || caStatus == 2.toByte()) {
+                    Log.d(TAG, "[DEBUG-ATCA] CA start -> MediaController.startSpeaking status=$caStatus")
                     MediaController.startSpeaking()
-                } else if (conversationAwarenessNotification.status == 6.toByte() ||conversationAwarenessNotification.status == 8.toByte() || conversationAwarenessNotification.status == 9.toByte()) {
+                } else if (caStatus == 6.toByte() || caStatus == 8.toByte() || caStatus == 9.toByte()) {
+                    Log.d(TAG, "[DEBUG-ATCA] CA end -> MediaController.stopSpeaking status=$caStatus")
                     MediaController.stopSpeaking()
                 }
                 autoTransparencyController.onConversationalAwarenessChanged(
-                    conversationAwarenessNotification.status
+                    caStatus
                 )
 
                 Log.d(
                     "AirPodsParser",
-                    "Conversation Awareness: ${conversationAwarenessNotification.status}"
+                    "Conversation Awareness: $caStatus"
                 )
             }
 
@@ -961,6 +989,12 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                 if (command.identifier == AACPManager.Companion.ControlCommandIdentifiers.LISTENING_MODE.value) {
                     ancNotification.setStatus(byteArrayOf(command.value.takeIf { it.isNotEmpty() }
                         ?.get(0) ?: 0x00.toByte()))
+                    Log.d(
+                        TAG,
+                        "[DEBUG-ATCA] listening mode control command value=${ancNotification.status} " +
+                            "musicActive=${MediaController.getMusicActive()} lastKnown=${MediaController.getLastKnownMusicActive()} " +
+                            "caStatus=${conversationAwarenessNotification.status}"
+                    )
                     sendANCBroadcast()
                     updateNoiseControlWidget()
                     autoTransparencyController.onListeningModeChanged(ancNotification.status)
@@ -2820,7 +2854,14 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                             })
 
                     setupStemActions()
-                    autoTransparencyController.onControlChannelReady(getCurrentPlaybackActiveForAutoTransparency())
+                    val playbackActiveForAutoTransparency = getCurrentPlaybackActiveForAutoTransparency()
+                    Log.d(
+                        TAG,
+                        "[DEBUG-ATCA] control channel ready playbackActive=$playbackActiveForAutoTransparency " +
+                            "musicActive=${MediaController.getMusicActive()} lastKnown=${MediaController.getLastKnownMusicActive()} " +
+                            "caStatus=${conversationAwarenessNotification.status} anc=${ancNotification.status}"
+                    )
+                    autoTransparencyController.onControlChannelReady(playbackActiveForAutoTransparency)
 
                     while (socket.isConnected) {
                         try {
