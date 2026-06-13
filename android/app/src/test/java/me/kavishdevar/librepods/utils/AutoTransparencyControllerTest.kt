@@ -122,6 +122,23 @@ class AutoTransparencyControllerTest {
     }
 
     @Test
+    fun finalConversationAwarenessEndForcesPreferredModeWhilePlaying() {
+        val fixture = Fixture()
+        fixture.controller.onListeningModeChanged(AutoTransparencyController.MODE_NOISE_CANCELLATION)
+        fixture.controller.onPlaybackStateChanged(true)
+        fixture.scheduler.advanceBy(AutoTransparencyController.PLAY_ENFORCE_DELAY_MS)
+        fixture.sentModes.clear()
+
+        fixture.controller.onConversationalAwarenessChanged(1)
+        fixture.controller.onConversationalAwarenessChanged(8)
+        assertTrue(fixture.sentModes.isEmpty())
+
+        fixture.controller.onConversationalAwarenessChanged(9)
+
+        assertEquals(listOf(AutoTransparencyController.MODE_NOISE_CANCELLATION), fixture.sentModes)
+    }
+
+    @Test
     fun learningIgnoresAutomationEcho() {
         val fixture = Fixture()
         fixture.controller.onPlaybackStateChanged(true)

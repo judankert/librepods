@@ -209,6 +209,15 @@ class AutoTransparencyController internal constructor(
                 force = false
             )
         }
+
+        if (status == 9.toByte() && playbackActive == true) {
+            logger.d("[DEBUG-ATCA] final CA end -> force playing-mode reapply ${debugState()}")
+            applyForCurrentPlayback(
+                reason = "conversational_awareness_finalized",
+                immediatePause = true,
+                force = true
+            )
+        }
     }
 
     fun onPlaybackResumedDuringConversationalAwareness(): Boolean {
