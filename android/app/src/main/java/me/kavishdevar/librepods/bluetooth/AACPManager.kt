@@ -25,6 +25,7 @@ import me.kavishdevar.librepods.data.Capability
 import me.kavishdevar.librepods.data.CustomEq
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.io.encoding.ExperimentalEncodingApi
 
 /**
@@ -34,6 +35,7 @@ import kotlin.io.encoding.ExperimentalEncodingApi
  */
 class AACPManager {
     private val TAG = "AACPManager[${System.identityHashCode(this)}]"
+    private val txSequence = AtomicLong()
     companion object {
         @Suppress("unused")
         object Opcodes {
@@ -1138,6 +1140,7 @@ class AACPManager {
 
     @OptIn(ExperimentalStdlibApi::class)
     fun sendPacket(packet: ByteArray): Boolean {
+        val sequence = txSequence.incrementAndGet()
         try {
             Log.d(TAG, "Sending packet: ${packet.joinToString(" ") { "%02X".format(it) }}")
 
@@ -1159,18 +1162,30 @@ class AACPManager {
                 )
             }
 
-            val socket = BluetoothConnectionManager.aacpSocket ?: return false
+            val socket = BluetoothConnectionManager.aacpSocket
+            Log.d(
+                TAG,
+                "[DEBUG-BTTRACE] tx#$sequence begin size=${packet.size} " +
+                    "opcode=${packet.getOrNull(4)?.toUByte()?.toString(16)} " +
+                    "socket=${socket?.let { System.identityHashCode(it) }} " +
+                    "connected=${socket?.isConnected} thread=${Thread.currentThread().name}"
+            )
+            if (socket == null) {
+                Log.w(TAG, "[DEBUG-BTTRACE] tx#$sequence skipped: no AACP socket")
+                return false
+            }
 
             if (socket.isConnected) {
                 socket.outputStream?.write(packet)
                 socket.outputStream?.flush()
+                Log.d(TAG, "[DEBUG-BTTRACE] tx#$sequence complete")
                 return true
             } else {
-                Log.d(TAG, "Can't send packet: Socket not initialized or connected")
+                Log.w(TAG, "[DEBUG-BTTRACE] tx#$sequence skipped: socket not connected")
                 return false
             }
         } catch (e: Exception) {
-            Log.e(TAG, "Error sending packet: ${e.message}")
+            Log.e(TAG, "[DEBUG-BTTRACE] tx#$sequence failed: ${e.message}", e)
             return false
         }
     }

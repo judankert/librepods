@@ -94,6 +94,7 @@ class ATTManagerv2 {
                 output.write(pdu)
                 output.flush()
             }
+            Log.d(TAG, "[DEBUG-BTTRACE] ATT read tx handle=0x${String.format("%02X", handle.value)} socket=${System.identityHashCode(socket)} connected=${socket.isConnected}")
             Log.d(TAG, "sending read request: ${pdu.joinToString(" ") { String.format("%02X", it) }}")
 
             val resp = waitForResponse(0x0B, timeoutMillis) ?: run {
@@ -125,6 +126,7 @@ class ATTManagerv2 {
                 output.write(pdu)
                 output.flush()
             }
+            Log.d(TAG, "[DEBUG-BTTRACE] ATT write tx handle=0x${String.format("%02X", handle)} size=${data.size} socket=${System.identityHashCode(socket)} connected=${socket.isConnected}")
             Log.d(TAG, "sending write request: ${pdu.joinToString(" ") { String.format("%02X", it) }}")
 
             val resp = waitForResponse(0x13, timeoutMillis) ?: run {
@@ -142,6 +144,7 @@ class ATTManagerv2 {
         characteristicList.clear()
         stopReader()
         val socket = BluetoothConnectionManager.attSocket?: return
+        Log.d(TAG, "[DEBUG-BTTRACE] ATT close requested socket=${System.identityHashCode(socket)} connected=${socket.isConnected}")
         try {
             socket.close()
         } catch (e: Exception) {
@@ -164,6 +167,7 @@ class ATTManagerv2 {
             try {
                 val len = input.read(buffer)
                 if (len == -1) {
+                    Log.d(TAG, "[DEBUG-BTTRACE] ATT reader received EOF socket=${System.identityHashCode(socket)}")
                     Log.w(TAG, "ATT input stream ended")
                     break
                 }
