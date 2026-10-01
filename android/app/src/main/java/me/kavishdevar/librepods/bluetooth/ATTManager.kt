@@ -19,6 +19,7 @@
 package me.kavishdevar.librepods.bluetooth
 
 import android.util.Log
+import android.bluetooth.BluetoothSocket
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
@@ -44,30 +45,53 @@ class ATTManagerv2 {
     private val responseQueues = ConcurrentHashMap<Byte, LinkedBlockingQueue<ByteArray>>()
 
     private val readerRunning = AtomicBoolean(false)
+    private val readerGeneration = java.util.concurrent.atomic.AtomicLong()
     private var readerThread: Thread? = null
+    @Volatile private var readerSocket: BluetoothSocket? = null
 
     private var onNotificationReceived: ((handle: Byte, value: ByteArray) -> Unit)? = null
 
-    fun startReader() {
-        if (readerRunning.getAndSet(true)) return
+    @Synchronized fun startReader(socket: BluetoothSocket? = BluetoothConnectionManager.attSocket) {
+        val capturedSocket = socket ?: return
+        // Never leave an old reader marked running when a replacement socket arrives.
+        stopReaderLocked(closeSocket = readerSocket !== capturedSocket)
+        val generation = readerGeneration.incrementAndGet()
+        readerSocket = capturedSocket
+        readerRunning.set(true)
 
         readerThread = Thread {
             try {
-                runReaderLoop()
+                runReaderLoop(capturedSocket, generation)
             } catch (t: Throwable) {
                 Log.e(TAG, "reader thread crashed: ${t.message}", t)
             } finally {
-                readerRunning.set(false)
+                if (readerGeneration.get() == generation) {
+                    readerRunning.set(false)
+                    readerSocket = null
+                    readerThread = null
+                }
                 Log.d(TAG, "reader thread stopped")
             }
         }.also { it.name = "ATT-Reader"; it.isDaemon = true; it.start() }
         Log.d(TAG, "reader started")
     }
 
-    fun stopReader() {
+    @Synchronized fun stopReader() {
+        stopReaderLocked(closeSocket = false)
+    }
+
+    @Synchronized fun stopReader(socket: BluetoothSocket) {
+        if (readerSocket === socket) stopReaderLocked(closeSocket = false)
+    }
+
+    @Synchronized private fun stopReaderLocked(closeSocket: Boolean) {
         readerRunning.set(false)
+        readerGeneration.incrementAndGet()
         readerThread?.interrupt()
         readerThread = null
+        val previous = readerSocket
+        readerSocket = null
+        if (closeSocket && previous != null) runCatching { previous.close() }
     }
 
     fun setOnNotificationReceived(listener: ((handle: Byte, value: ByteArray) -> Unit)?) {
@@ -153,17 +177,12 @@ class ATTManagerv2 {
         Log.d(TAG, "ATT disconnected")
     }
 
-    private fun runReaderLoop() {
-        val socket = BluetoothConnectionManager.attSocket ?: run {
-            Log.w(TAG, "ATT socket not available. stopping reader")
-            readerRunning.set(false)
-            return
-        }
+    private fun runReaderLoop(socket: BluetoothSocket, generation: Long) {
 
         val input = socket.inputStream
         val buffer = ByteArray(512)
 
-        while (readerRunning.get()) {
+        while (readerRunning.get() && readerGeneration.get() == generation && BluetoothConnectionManager.attSocket === socket) {
             try {
                 val len = input.read(buffer)
                 if (len == -1) {
@@ -171,6 +190,7 @@ class ATTManagerv2 {
                     Log.w(TAG, "ATT input stream ended")
                     break
                 }
+                if (readerGeneration.get() != generation || BluetoothConnectionManager.attSocket !== socket) break
                 val data = buffer.copyOfRange(0, len)
                 if (data.isEmpty()) continue
 
@@ -200,7 +220,7 @@ class ATTManagerv2 {
             }
         }
 
-        readerRunning.set(false)
+        if (readerGeneration.get() == generation) readerRunning.set(false)
     }
 
     private fun waitForResponse(opcode: Byte, timeoutMillis: Long): ByteArray? {

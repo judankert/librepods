@@ -78,6 +78,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeout
@@ -90,6 +92,8 @@ import me.kavishdevar.librepods.bluetooth.ATTHandles
 import me.kavishdevar.librepods.bluetooth.ATTManagerv2
 import me.kavishdevar.librepods.bluetooth.BLEManager
 import me.kavishdevar.librepods.bluetooth.BluetoothConnectionManager
+import me.kavishdevar.librepods.bluetooth.BlockingSocketConnect
+import me.kavishdevar.librepods.bluetooth.ConnectionSessionGuard
 import me.kavishdevar.librepods.bluetooth.createBluetoothSocket
 import me.kavishdevar.librepods.data.AirPodsInstance
 import me.kavishdevar.librepods.data.AirPodsModels
@@ -166,6 +170,8 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
     private var otherDeviceTookOver = false
 
     private val diagnosticAttempts = AtomicLong()
+    private val sessionGuard = ConnectionSessionGuard()
+    private val connectionScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var diagnosticMonitor: BluetoothDiagnosticMonitor? = null
 
     private fun bluetoothTrace(message: String) {
@@ -765,14 +771,27 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
 //                    }
 
                 } else if (intent?.action == AirPodsNotifications.AIRPODS_DISCONNECTED) {
+                    val originGeneration = intent.getLongExtra("lp_diag_generation", -1)
+                    val originSocket = intent.getIntExtra("lp_diag_socket", -1)
+                    if (originGeneration >= 0 && (!sessionGuard.isCurrent(originGeneration) ||
+                            BluetoothConnectionManager.aacpSocket?.let { System.identityHashCode(it) } != originSocket)) {
+                        bluetoothTrace("stale disconnect ignored generation=$originGeneration socket=$originSocket")
+                        return
+                    }
                     socketTrace("disconnect broadcast received originAttempt=${intent.getLongExtra("lp_diag_attempt", -1)} originReader=${intent.getIntExtra("lp_diag_reader", -1)}")
+                    if (originGeneration >= 0) sessionGuard.invalidate(originGeneration)
                     device = null
 //                    isConnectedLocally = false
                     popupShown = false
                     updateNotificationContent(false)
                     aacpManager.disconnected()
+                    attManager.stopReader()
+                    val oldAacp = BluetoothConnectionManager.aacpSocket
+                    val oldAtt = BluetoothConnectionManager.attSocket
                     BluetoothConnectionManager.aacpSocket = null
                     BluetoothConnectionManager.attSocket = null
+                    runCatching { oldAacp?.close() }
+                    runCatching { oldAtt?.close() }
                 }
             }
         }
@@ -2752,12 +2771,18 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
         adapter: BluetoothAdapter, device: BluetoothDevice, manual: Boolean = false
     ) {
         val diagnosticAttempt = diagnosticAttempts.incrementAndGet()
+        val sessionGeneration = sessionGuard.beginAttempt()
+        if (sessionGeneration == null) {
+            bluetoothTrace("attempt=$diagnosticAttempt skipped: another socket attempt is in flight")
+            return
+        }
         bluetoothTrace(
             "attempt=$diagnosticAttempt connect requested address=${device.address} manual=$manual " +
                 "existing=${BluetoothConnectionManager.aacpSocket?.isConnected}"
         )
         if (BluetoothConnectionManager.aacpSocket != null && BluetoothConnectionManager.aacpSocket?.isConnected == true) {
             bluetoothTrace("attempt=$diagnosticAttempt skipped: existing AACP connected")
+            sessionGuard.fail(sessionGeneration)
             return
         }
         Log.d(TAG, "<LogCollector:Start> Connecting to socket")
@@ -2768,43 +2793,41 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
         } catch (e: Exception) {
             Log.e(TAG, "Failed to create BluetoothSocket: ${e.message}")
             showSocketConnectionFailureNotification("Failed to create Bluetooth socket: ${e.localizedMessage}")
+            sessionGuard.fail(sessionGeneration)
             return
         }
 
+        if (!sessionGuard.trackPendingSocket(sessionGeneration, socket)) {
+            runCatching { socket.close() }
+            sessionGuard.fail(sessionGeneration)
+            return
+        }
         try {
             runBlocking {
                 withTimeout(5000.milliseconds) {
                     try {
-                        socket.connect()
+                        BlockingSocketConnect.connect(socket, 5_000) { socket.connect() }
                         bluetoothTrace(
                             "attempt=$diagnosticAttempt AACP socket.connect returned address=${device.address} " +
                                 "socket=${System.identityHashCode(socket)} connected=${socket.isConnected}"
                         )
                         this@AirPodsService.device = device
-                        val xposedRemotePref = XposedRemotePrefProvider.create()
-                        val attSocket = if (xposedRemotePref.getBoolean("vendor_id_hook", false)) {
-                            createBluetoothSocket(
-                                adapter,
-                                device,
-                                ParcelUuid.fromString("00000000-0000-0000-0000-000000000000"),
-                                31
-                            )
-                        } else null
-                        attSocket?.connect()
-                        bluetoothTrace(
-                            "attempt=$diagnosticAttempt ATT socket.connect returned socket=${attSocket?.let { System.identityHashCode(it) }} " +
-                                "connected=${attSocket?.isConnected}"
-                        )
-
-                        if (attSocket != null) {
-                            attManager.startReader()
-                            attManager.readCharacteristic(ATTHandles.LOUD_SOUND_REDUCTION)
-                            attManager.readCharacteristic(ATTHandles.TRANSPARENCY)
-                            attManager.readCharacteristic(ATTHandles.HEARING_AID)
-                        }
-
+                        // Publish the required AACP channel before any optional ATT work.
+                        val previousAacp = BluetoothConnectionManager.aacpSocket
                         BluetoothConnectionManager.aacpSocket = socket
-                        BluetoothConnectionManager.attSocket = attSocket
+                        if (previousAacp !== socket) runCatching { previousAacp?.close() }
+                        val previousAtt = BluetoothConnectionManager.attSocket
+                        attManager.stopReader()
+                        if (previousAtt != null) runCatching { previousAtt.close() }
+                        if (BluetoothConnectionManager.attSocket === previousAtt) BluetoothConnectionManager.attSocket = null
+                        if (!sessionGuard.publish(sessionGeneration)) {
+                            runCatching { socket.close() }
+                            if (BluetoothConnectionManager.aacpSocket === socket) BluetoothConnectionManager.aacpSocket = null
+                            throw IllegalStateException("connection attempt was superseded")
+                        }
+                        sessionGuard.clearPendingSocket(sessionGeneration, socket)
+                        socketTrace("attempt=$diagnosticAttempt AACP socket published")
+
                         socketTrace("attempt=$diagnosticAttempt sockets assigned")
 
                         // Create AirPodsInstance from stored config if available
@@ -2842,6 +2865,14 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                         }
                         sendBroadcast(Intent(AirPodsNotifications.AIRPODS_L2CAP_CONNECTED))
                     } catch (e: Exception) {
+                        if (BluetoothConnectionManager.aacpSocket === socket) {
+                            BluetoothConnectionManager.aacpSocket = null
+                            BluetoothConnectionManager.attSocket?.let { runCatching { it.close() } }
+                            BluetoothConnectionManager.attSocket = null
+                        }
+                        sessionGuard.fail(sessionGeneration)
+                        sessionGuard.invalidate(sessionGeneration)
+                        runCatching { socket.close() }
                         bluetoothTrace("attempt=$diagnosticAttempt connect transaction failed: ${e.javaClass.simpleName}: ${e.message}")
 //                        sharedPreferences.edit { putBoolean("connection_successful", false) }
                         Log.d(
@@ -2870,27 +2901,34 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                 }
                 return
             }
+            if (!sessionGuard.isCurrent(sessionGeneration) || BluetoothConnectionManager.aacpSocket !== socket) return
             this@AirPodsService.device = device
-            BluetoothConnectionManager.aacpSocket?.let {
+            socket.let {
                 bluetoothTrace("attempt=$diagnosticAttempt reader=${System.identityHashCode(it)} local=${System.identityHashCode(socket)} global=${BluetoothConnectionManager.aacpSocket?.let { current -> System.identityHashCode(current) }}")
                 aacpManager.sendPacket(aacpManager.createHandshakePacket())
                 aacpManager.sendSetFeatureFlagsPacket()
                 aacpManager.sendNotificationRequest()
                 Log.d(TAG, "Requesting proximity keys")
                 aacpManager.sendRequestProximityKeys((AACPManager.Companion.ProximityKeyType.IRK.value + AACPManager.Companion.ProximityKeyType.ENC_KEY.value).toByte())
-                CoroutineScope(Dispatchers.IO).launch {
+                connectionScope.launch {
                     delay(200)
+                    if (!sessionGuard.isCurrent(sessionGeneration) || BluetoothConnectionManager.aacpSocket !== socket) return@launch
                     aacpManager.sendPacket(aacpManager.createHandshakePacket())
                     delay(200)
+                    if (!sessionGuard.isCurrent(sessionGeneration) || BluetoothConnectionManager.aacpSocket !== socket) return@launch
                     aacpManager.sendSetFeatureFlagsPacket()
                     delay(200)
+                    if (!sessionGuard.isCurrent(sessionGeneration) || BluetoothConnectionManager.aacpSocket !== socket) return@launch
                     aacpManager.sendNotificationRequest()
                     delay(200)
+                    if (!sessionGuard.isCurrent(sessionGeneration) || BluetoothConnectionManager.aacpSocket !== socket) return@launch
                     aacpManager.sendSomePacketIDontKnowWhatItIs()
                     delay(200)
+                    if (!sessionGuard.isCurrent(sessionGeneration) || BluetoothConnectionManager.aacpSocket !== socket) return@launch
                     aacpManager.sendRequestProximityKeys((AACPManager.Companion.ProximityKeyType.IRK.value + AACPManager.Companion.ProximityKeyType.ENC_KEY.value).toByte())
                     if (!handleIncomingCallOnceConnected) startHeadTracking() else handleIncomingCall()
                     Handler(Looper.getMainLooper()).postDelayed({
+                        if (!sessionGuard.isCurrent(sessionGeneration) || BluetoothConnectionManager.aacpSocket !== socket) return@postDelayed
                         aacpManager.sendPacket(aacpManager.createHandshakePacket())
                         aacpManager.sendSetFeatureFlagsPacket()
                         aacpManager.sendNotificationRequest()
@@ -2914,10 +2952,11 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                     )
                     autoTransparencyController.onControlChannelReady(playbackActiveForAutoTransparency)
 
-                    while (socket.isConnected) {
+                    while (socket.isConnected && sessionGuard.isCurrent(sessionGeneration) && BluetoothConnectionManager.aacpSocket === socket) {
                         try {
                             val buffer = ByteArray(1024)
                             val bytesRead = it.inputStream.read(buffer)
+                            if (!sessionGuard.isCurrent(sessionGeneration) || BluetoothConnectionManager.aacpSocket !== socket) return@launch
                             var data: ByteArray
                             if (bytesRead > 0) {
                                 data = buffer.copyOfRange(0, bytesRead)
@@ -2942,43 +2981,97 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                                 }
 
                             } else if (bytesRead == -1) {
+                                if (!sessionGuard.isCurrent(sessionGeneration) || BluetoothConnectionManager.aacpSocket !== socket) return@launch
                                 socketTrace("attempt=$diagnosticAttempt reader=${System.identityHashCode(it)} local=${System.identityHashCode(socket)} AACP reader received EOF")
                                 Log.d("AirPodsService", "socket closed (bytesRead = -1)")
                                 sendBroadcast(Intent(AirPodsNotifications.AIRPODS_DISCONNECTED).apply {
                                     putExtra("lp_diag_attempt", diagnosticAttempt)
                                     putExtra("lp_diag_reader", System.identityHashCode(it))
+                                    putExtra("lp_diag_generation", sessionGeneration)
+                                    putExtra("lp_diag_socket", System.identityHashCode(socket))
                                     setPackage(packageName)
                                 })
-                                aacpManager.disconnected()
                                 return@launch
                             }
                         } catch (e: Exception) {
+                            if (!sessionGuard.isCurrent(sessionGeneration) || BluetoothConnectionManager.aacpSocket !== socket) return@launch
                             socketTrace("attempt=$diagnosticAttempt reader=${System.identityHashCode(it)} local=${System.identityHashCode(socket)} AACP reader failed: ${e.javaClass.simpleName}: ${e.message}")
                             Log.w(TAG, "Error reading data, we have probably disconnected.")
                             e.printStackTrace()
                             sendBroadcast(Intent(AirPodsNotifications.AIRPODS_DISCONNECTED).apply {
                                     putExtra("lp_diag_attempt", diagnosticAttempt)
                                     putExtra("lp_diag_reader", System.identityHashCode(it))
+                                    putExtra("lp_diag_generation", sessionGeneration)
+                                    putExtra("lp_diag_socket", System.identityHashCode(socket))
                                 setPackage(packageName)
                             })
-                            aacpManager.disconnected()
                             return@launch
                         }
 
                     }
+                    if (!sessionGuard.isCurrent(sessionGeneration) || BluetoothConnectionManager.aacpSocket !== socket) return@launch
                     socketTrace("attempt=$diagnosticAttempt reader=${System.identityHashCode(it)} local=${System.identityHashCode(socket)} AACP reader exited because socket is no longer connected")
                     Log.d("AirPods Service", "socket closed")
-//                        isConnectedLocally = false
-                    aacpManager.disconnected()
                     updateNotificationContent(false)
                     sendBroadcast(Intent(AirPodsNotifications.AIRPODS_DISCONNECTED).apply {
-                                    putExtra("lp_diag_attempt", diagnosticAttempt)
-                                    putExtra("lp_diag_reader", System.identityHashCode(it))
+                        putExtra("lp_diag_attempt", diagnosticAttempt)
+                        putExtra("lp_diag_reader", System.identityHashCode(it))
+                        putExtra("lp_diag_generation", sessionGeneration)
+                        putExtra("lp_diag_socket", System.identityHashCode(socket))
                         setPackage(packageName)
                     })
                 }
+                // ATT is optional and runs outside the bounded primary AACP handshake.
+                connectionScope.launch {
+                    if (!sessionGuard.isCurrent(sessionGeneration) || BluetoothConnectionManager.aacpSocket !== socket) return@launch
+                    var candidate: BluetoothSocket? = null
+                    try {
+                        val prefs = XposedRemotePrefProvider.create()
+                        if (!prefs.getBoolean("vendor_id_hook", false)) return@launch
+                        val attCandidate = createBluetoothSocket(
+                            adapter, device,
+                            ParcelUuid.fromString("00000000-0000-0000-0000-000000000000"), 31
+                        )
+                        candidate = attCandidate
+                        if (!sessionGuard.trackActiveSocket(sessionGeneration, attCandidate)) {
+                            runCatching { attCandidate.close() }
+                            return@launch
+                        }
+                        BlockingSocketConnect.connect(attCandidate, 5_000) { attCandidate.connect() }
+                        if (!sessionGuard.isCurrent(sessionGeneration) || BluetoothConnectionManager.aacpSocket !== socket) {
+                            runCatching { attCandidate.close() }
+                            sessionGuard.clearPendingSocket(sessionGeneration, attCandidate)
+                            return@launch
+                        }
+                        BluetoothConnectionManager.attSocket = attCandidate
+                        sessionGuard.clearPendingSocket(sessionGeneration, attCandidate)
+                        attManager.startReader(attCandidate)
+                        runCatching { attManager.readCharacteristic(ATTHandles.LOUD_SOUND_REDUCTION) }
+                        runCatching { attManager.readCharacteristic(ATTHandles.TRANSPARENCY) }
+                        runCatching { attManager.readCharacteristic(ATTHandles.HEARING_AID) }
+                    } catch (attError: Exception) {
+                        bluetoothTrace("attempt=$diagnosticAttempt optional ATT setup failed: ${attError.javaClass.simpleName}: ${attError.message}")
+                        candidate?.let { owned ->
+                            if (BluetoothConnectionManager.attSocket === owned) {
+                                BluetoothConnectionManager.attSocket = null
+                                attManager.stopReader(owned)
+                            }
+                            runCatching { owned.close() }
+                            sessionGuard.clearPendingSocket(sessionGeneration, owned)
+                        }
+                    }
+                }
             }
         } catch (e: Exception) {
+            sessionGuard.fail(sessionGeneration)
+            sessionGuard.invalidate(sessionGeneration)
+            sessionGuard.clearPendingSocket(sessionGeneration, socket)
+            if (BluetoothConnectionManager.aacpSocket === socket) {
+                BluetoothConnectionManager.aacpSocket = null
+                BluetoothConnectionManager.attSocket?.let { runCatching { it.close() } }
+                BluetoothConnectionManager.attSocket = null
+            }
+            runCatching { socket.close() }
             e.printStackTrace()
             Log.d(TAG, "Failed to connect to BluetoothConnectionManager.aacpSocket?: ${e.message}")
             showSocketConnectionFailureNotification("Failed to establish connection: ${e.localizedMessage}")
@@ -3282,6 +3375,13 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
     override fun onDestroy() {
         diagnosticMonitor?.stop()
         diagnosticMonitor = null
+        if (this::attManager.isInitialized) attManager.stopReader()
+        sessionGuard.shutdown()
+        connectionScope.cancel()
+        BluetoothConnectionManager.aacpSocket?.let { runCatching { it.close() } }
+        BluetoothConnectionManager.attSocket?.let { runCatching { it.close() } }
+        BluetoothConnectionManager.aacpSocket = null
+        BluetoothConnectionManager.attSocket = null
         clearPacketLogs()
         Log.d(TAG, "Service stopped is being destroyed for some reason!")
 

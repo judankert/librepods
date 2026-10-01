@@ -56,26 +56,26 @@ uint8_t fake_l2c_fcr_chk_chan_modes(void *p_ccb) {
 }
 
 tBTA_STATUS fake_BTA_DmSetLocalDiRecord(tSDP_DI_RECORD *p_device_info, uint32_t *p_handle) {
-
-    LOGI("fake_BTA_DmSetLocalDiRecord called");
-
-    if (original_BTA_DmSetLocalDiRecord &&
-        enableSdpHook.load(std::memory_order_relaxed))
-        original_BTA_DmSetLocalDiRecord(p_device_info, p_handle);
-
-    LOGI("fake_BTA_DmSetLocalDiRecord: modifying vendor to 0x004C, vendor_id_source to 0x0001");
-
-    if (p_device_info) {
-        p_device_info->vendor = 0x004C;
-        p_device_info->vendor_id_source = 0x0001;
+    if (!original_BTA_DmSetLocalDiRecord) {
+        LOGE("SDP vendor hook has no original implementation");
+        return BTA_FAILURE;
     }
 
-    LOGI("fake_BTA_DmSetLocalDiRecord: returning status %d",
-         original_BTA_DmSetLocalDiRecord ? original_BTA_DmSetLocalDiRecord(p_device_info, p_handle)
-                                         : BTA_FAILURE);
-    return original_BTA_DmSetLocalDiRecord ? original_BTA_DmSetLocalDiRecord(p_device_info,
-                                                                             p_handle)
-                                           : BTA_FAILURE;
+    // A disabled hook must leave Android's device identity untouched. Call the
+    // state-changing original exactly once, including when logging its result.
+    if (!enableSdpHook.load(std::memory_order_relaxed) || !p_device_info) {
+        const tBTA_STATUS status = original_BTA_DmSetLocalDiRecord(p_device_info, p_handle);
+        LOGI("SDP vendor hook bypassed, status=%d", status);
+        return status;
+    }
+
+    // Do not mutate the caller's record, which may be reused for later records.
+    tSDP_DI_RECORD apple_record = *p_device_info;
+    apple_record.vendor = 0x004C;
+    apple_record.vendor_id_source = 0x0001;
+    const tBTA_STATUS status = original_BTA_DmSetLocalDiRecord(&apple_record, p_handle);
+    LOGI("SDP vendor hook applied once, status=%d", status);
+    return status;
 }
 
 static bool decompressXZ(const uint8_t *input, size_t input_size, std::vector<uint8_t> &output) {

@@ -75,7 +75,7 @@ android {
             if (releaseSigningAvailable) {
                 signingConfig = signingConfigs.getByName("release")
             }
-            versionNameSuffix = "-diag-oneplus-20260930-debug"
+            versionNameSuffix = "-stability-oneplus-20260930-debug"
             defaultConfig {
                 minSdk = 33
             }

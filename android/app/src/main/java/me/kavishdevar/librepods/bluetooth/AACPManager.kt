@@ -36,6 +36,7 @@ import kotlin.io.encoding.ExperimentalEncodingApi
 class AACPManager {
     private val TAG = "AACPManager[${System.identityHashCode(this)}]"
     private val txSequence = AtomicLong()
+    private val writeLock = Any()
     companion object {
         @Suppress("unused")
         object Opcodes {
@@ -1176,8 +1177,16 @@ class AACPManager {
             }
 
             if (socket.isConnected) {
-                socket.outputStream?.write(packet)
-                socket.outputStream?.flush()
+                synchronized(writeLock) {
+                    // Recheck after acquiring the writer lock to avoid sending on a replacement session.
+                    if (BluetoothConnectionManager.aacpSocket !== socket || !socket.isConnected) {
+                        Log.w(TAG, "[DEBUG-BTTRACE] tx#$sequence skipped: AACP session changed")
+                        return false
+                    }
+                    val output = socket.outputStream ?: return false
+                    output.write(packet)
+                    output.flush()
+                }
                 Log.d(TAG, "[DEBUG-BTTRACE] tx#$sequence complete")
                 return true
             } else {

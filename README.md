@@ -259,3 +259,7 @@ If you see any misuse of the LibrePods name or logo, please report it to [me@kav
 The SF Pro font used in the Android app is the property of Apple Inc.. This will be removed in future versions of the app and replaced with an open alternative soon.
 
 AirPods, AirPods Pro, AirPods Max, and the AirPods logo are trademarks of Apple Inc. The LibrePods project is not affiliated with or endorsed by Apple Inc. in any way.
+
+## Private OnePlus stability trial
+
+See [trial patch, verification and rollback](docs/oneplus-stability-trial-20260930.md). This is an experimental local build, not an upstream release or confirmed Bluetooth fix.
