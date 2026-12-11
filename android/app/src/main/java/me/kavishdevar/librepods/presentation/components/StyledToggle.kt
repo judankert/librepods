@@ -54,6 +54,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
@@ -76,7 +77,8 @@ fun StyledToggle(
     checked: Boolean = false,
     enabled: Boolean = true,
     onCheckedChange: (Boolean) -> Unit,
-    header: Boolean = false
+    header: Boolean = false,
+    stateKnown: Boolean = true
 ) {
     val m3eEnabled = LocalDesignSystem.current == DesignSystem.Material
     Column(modifier = Modifier.padding(vertical = 12.dp)) {
@@ -112,7 +114,8 @@ fun StyledToggle(
                     onCheckedChange = onCheckedChange,
                     index = 0,
                     count = 1,
-                    header = header
+                    header = header,
+                    stateKnown = stateKnown
                 )
             } else {
                 StyledToggleContent(
@@ -121,7 +124,8 @@ fun StyledToggle(
                     enabled = enabled,
                     onCheckedChange = onCheckedChange,
                     index = 0,
-                    count = 1
+                    count = 1,
+                    stateKnown = stateKnown
                 )
             }
         }
@@ -145,6 +149,7 @@ fun StyledListScope.StyledToggle(
     checked: Boolean = false,
     enabled: Boolean = true,
     onCheckedChange: (Boolean) -> Unit,
+    stateKnown: Boolean = true,
 ) {
     item { index, count ->
         StyledToggleContent(
@@ -154,7 +159,8 @@ fun StyledListScope.StyledToggle(
             enabled = enabled,
             onCheckedChange = onCheckedChange,
             index = index,
-            count = count
+            count = count,
+            stateKnown = stateKnown
         )
     }
 }
@@ -169,7 +175,8 @@ private fun StyledToggleContent(
     onCheckedChange: (Boolean) -> Unit,
     index: Int,
     count: Int,
-    header: Boolean = false
+    header: Boolean = false,
+    stateKnown: Boolean = true
 ) {
     val currentChecked by rememberUpdatedState(checked)
 
@@ -209,14 +216,18 @@ private fun StyledToggleContent(
                     selectedShape = RoundedCornerShape(24.dp),
                     hoveredShape = RoundedCornerShape(24.dp),
                 ),
-                onClick = { onCheckedChange(!currentChecked) },
+                onClick = { if (enabled && stateKnown) onCheckedChange(!currentChecked) },
                 trailingContent = {
-                    Switch(
-                        checked = currentChecked,
-                        onCheckedChange = onCheckedChange,
-                        modifier = Modifier.padding(end = if (header) 8.dp else 0.dp),
-                        enabled = enabled
-                    )
+                    if (!stateKnown) {
+                        Text(stringResource(R.string.device_state_unknown), style = MaterialTheme.typography.labelSmall)
+                    } else {
+                        Switch(
+                            checked = currentChecked,
+                            onCheckedChange = onCheckedChange,
+                            modifier = Modifier.padding(end = if (header) 8.dp else 0.dp),
+                            enabled = enabled
+                        )
+                    }
                 },
                 supportingContent = description?.let {
                     {
@@ -243,7 +254,7 @@ private fun StyledToggleContent(
                         color = if (header && enabled) MaterialTheme.colorScheme.onPrimaryContainer else Color.Unspecified
                     )
                 },
-                enabled = enabled,
+                enabled = enabled && stateKnown,
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.heightIn(min = 64.dp),
                 colors = if (header) ListItemDefaults.segmentedColors(containerColor = MaterialTheme.colorScheme.primaryContainer) else ListItemDefaults.segmentedColors()
@@ -276,7 +287,7 @@ private fun StyledToggleContent(
                         indication = null,
                         interactionSource = remember { MutableInteractionSource() }
                     ) {
-                        if (enabled) {
+                        if (enabled && stateKnown) {
                             scope.launch { haptics.performHapticFeedback(if (!currentChecked) HapticFeedbackType.ToggleOn else HapticFeedbackType.ToggleOff) }
                             onCheckedChange(!currentChecked)
                         }
@@ -304,11 +315,12 @@ private fun StyledToggleContent(
                     }
                 }
 
-                StyledSwitch(
+                if (!stateKnown) Text(stringResource(R.string.device_state_unknown), style = MaterialTheme.typography.labelSmall)
+                else StyledSwitch(
                     checked = checked,
                     enabled = enabled,
                     onCheckedChange = {
-                        if (enabled) {
+                        if (enabled && stateKnown) {
                             onCheckedChange(it)
                         }
                     }

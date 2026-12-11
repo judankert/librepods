@@ -39,6 +39,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -55,13 +56,13 @@ import androidx.compose.ui.unit.sp
 import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import dev.chrisbanes.haze.materials.ExperimentalHazeMaterialsApi
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
+
 import me.kavishdevar.librepods.R
 import me.kavishdevar.librepods.bluetooth.AACPManager
 import me.kavishdevar.librepods.data.parseTransparencySettingsResponse
 import me.kavishdevar.librepods.data.sendTransparencySettings
+import me.kavishdevar.librepods.data.hearingAidEnabled
+import me.kavishdevar.librepods.data.HearingAidOutcome
 import me.kavishdevar.librepods.presentation.components.ConfirmationDialog
 import me.kavishdevar.librepods.presentation.components.StyledList
 import me.kavishdevar.librepods.presentation.components.StyledListItem
@@ -73,6 +74,18 @@ import kotlin.io.encoding.ExperimentalEncodingApi
 
 private const val TAG = "AccessibilitySettings"
 
+@Composable
+internal fun hearingControlDiagnostic(outcome: HearingAidOutcome, swipe: Boolean = false): String? =
+    when (outcome) {
+        HearingAidOutcome.IDLE -> null
+        HearingAidOutcome.SENDING -> stringResource(R.string.hearing_control_sending)
+        HearingAidOutcome.SENT -> stringResource(R.string.hearing_control_sent)
+        HearingAidOutcome.CONFIRMED -> stringResource(if (swipe) R.string.hearing_control_swipe_status_received else R.string.hearing_control_confirmed)
+        HearingAidOutcome.TELEMETRY_UNAVAILABLE -> stringResource(R.string.hearing_control_no_status_reply)
+        HearingAidOutcome.PARTIAL_SEND_FAILED -> stringResource(R.string.hearing_control_partial_send_failed)
+        HearingAidOutcome.SEND_FAILED -> stringResource(R.string.hearing_control_send_failed)
+    }
+
 @SuppressLint("DefaultLocale")
 @ExperimentalHazeMaterialsApi
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalEncodingApi::class)
@@ -82,15 +95,17 @@ fun HearingAidScreen(viewModel: AirPodsViewModel, onNavigateHearingAidAdjustment
     val backdrop = rememberLayerBackdrop()
 
     val showDialog = remember { mutableStateOf(false) }
-    val initialLoad = remember { mutableStateOf(true) }
+
 
     val state by viewModel.uiState.collectAsState()
-
-    val hearingAidEnabled = remember {
-        val aidStatus = state.controlStates[AACPManager.Companion.ControlCommandIdentifiers.HEARING_AID]
-        val assistStatus = state.controlStates[AACPManager.Companion.ControlCommandIdentifiers.HEARING_ASSIST_CONFIG]
-        mutableStateOf((aidStatus?.getOrNull(1) == 0x01.toByte()) && (assistStatus?.getOrNull(0) == 0x01.toByte()))
+    LaunchedEffect(viewModel, state.isLocallyConnected) {
+        if (state.isLocallyConnected) viewModel.requestHearingStatus()
     }
+
+    val hearingAidEnabled = hearingAidEnabled(
+        state.controlStates[AACPManager.Companion.ControlCommandIdentifiers.HEARING_AID],
+        state.controlStates[AACPManager.Companion.ControlCommandIdentifiers.HEARING_ASSIST_CONFIG]
+    )
 
 
     val m3eEnabled = LocalDesignSystem.current == DesignSystem.Material
@@ -112,16 +127,7 @@ fun HearingAidScreen(viewModel: AirPodsViewModel, onNavigateHearingAidAdjustment
 //            val adjustMediaEnabled = remember { mutableStateOf(false) }
 //            val adjustPhoneEnabled = remember { mutableStateOf(false) }
 
-        LaunchedEffect(hearingAidEnabled.value) {
-            if (hearingAidEnabled.value && !initialLoad.value) {
-                showDialog.value = true
-            } else if (!hearingAidEnabled.value && !initialLoad.value) {
-                viewModel.setControlCommandValue(AACPManager.Companion.ControlCommandIdentifiers.HEARING_AID, byteArrayOf(0x01, 0x02))
-                viewModel.setControlCommandByte(AACPManager.Companion.ControlCommandIdentifiers.HEARING_ASSIST_CONFIG, 0x02.toByte())
-                hearingAidEnabled.value = false
-            }
-            initialLoad.value = false
-        }
+
 
 //            fun onAdjustPhoneChange(value: Boolean) {
 //                // TODO
@@ -134,13 +140,30 @@ fun HearingAidScreen(viewModel: AirPodsViewModel, onNavigateHearingAidAdjustment
         StyledList (title = stringResource(R.string.hearing_aid)) {
             StyledToggle(
                 label = stringResource(R.string.hearing_aid),
-                checked = hearingAidEnabled.value,
-                onCheckedChange = { hearingAidEnabled.value = it },
+                checked = state.hearingOperation.requestedTarget ?: (hearingAidEnabled == true),
+                stateKnown = true,
+                enabled = state.isLocallyConnected && !state.hearingOperation.pending,
+                onCheckedChange = { enabled ->
+                    if (enabled) showDialog.value = true
+                    else viewModel.requestHearingAid(false)
+                },
             )
             StyledListItem(
                 name = stringResource(R.string.adjustments),
                 onClick = onNavigateHearingAidAdjustments,
             )
+        }
+
+        Text(
+            text = if (!state.isLocallyConnected) stringResource(R.string.hearing_control_disconnected) else
+                hearingControlDiagnostic(state.hearingOperation.outcome) ?: if (hearingAidEnabled == null)
+                    stringResource(R.string.hearing_control_unknown) else
+                    stringResource(if (hearingAidEnabled) R.string.hearing_control_peer_on else R.string.hearing_control_peer_off),
+            style = MaterialTheme.typography.bodySmall,
+            modifier = Modifier.padding(horizontal = 16.dp)
+        )
+        state.hearingReadbackMessage?.let {
+            Text(it, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 16.dp))
         }
 
         Text(
@@ -208,34 +231,18 @@ fun HearingAidScreen(viewModel: AirPodsViewModel, onNavigateHearingAidAdjustment
         dismissText = "Cancel",
         onConfirm = {
             showDialog.value = false
-            val enrolled = state.controlStates[AACPManager.Companion.ControlCommandIdentifiers.HEARING_AID]?.getOrNull(0) == 0x01.toByte()
-            if (!enrolled) {
-                viewModel.setControlCommandValue(AACPManager.Companion.ControlCommandIdentifiers.HEARING_AID, byteArrayOf(0x01, 0x01))
+            // Only this explicit user confirmation can enable hearing assistance.
+            if (!viewModel.requestHearingAid(true)) return@ConfirmationDialog
+            val parsed = parseTransparencySettingsResponse(state.transparencyData)
+            if (state.attReady && parsed != null) {
+                sendTransparencySettings({ handle, value ->
+                    viewModel.setATTCharacteristicValue(handle, value, state.attGeneration)
+                }, parsed.copy(enabled = false))
             } else {
-                viewModel.setControlCommandValue(AACPManager.Companion.ControlCommandIdentifiers.HEARING_AID, byteArrayOf(0x01, 0x01))
-            }
-            viewModel.setControlCommandByte(AACPManager.Companion.ControlCommandIdentifiers.HEARING_ASSIST_CONFIG, 0x01.toByte())
-            hearingAidEnabled.value = true
-            CoroutineScope(Dispatchers.IO).launch {
-                try {
-                    if (state.hearingAidData.isEmpty()) {
-                        Log.w(TAG, "read failed")
-                        return@launch
-                    }
-                    val parsed = parseTransparencySettingsResponse(state.hearingAidData)
-                    if (parsed == null) {
-                        Log.w(TAG, "transparency parse failed")
-                        return@launch
-                    }
-                    val disabledSettings = parsed.copy(enabled = false)
-                    sendTransparencySettings(viewModel::setATTCharacteristicValue, disabledSettings)
-                } catch (e: Exception) {
-                    Log.e(TAG, "Error disabling transparency: ${e.message}")
-                }
+                Log.w(TAG, "Transparency settings unavailable; not writing uninitialized data")
             }
         },
         onDismiss = {
-            hearingAidEnabled.value = false
             showDialog.value = false
         },
          backdrop = backdrop

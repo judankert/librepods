@@ -36,12 +36,14 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.derivedStateOf
+
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -98,9 +100,7 @@ fun StyledSwitch(
 
     val backdrop = rememberLayerBackdrop()
     val switchBackdrop = rememberLayerBackdrop()
-    val fraction by remember {
-        derivedStateOf { if (checked) 1f else 0f }
-    }
+    val fraction = if (checked) 1f else 0f
     val animatedFraction = remember { Animatable(fraction) }
     val trackWidthPx = remember { mutableFloatStateOf(0f) }
     val density = LocalDensity.current
@@ -115,7 +115,11 @@ fun StyledSwitch(
     val totalDrag = remember { mutableFloatStateOf(0f) }
     val tapThreshold = 10f
     val isFirstComposition = remember { mutableStateOf(true) }
-    LaunchedEffect(checked) {
+    val gestureRevision = remember { mutableIntStateOf(0) }
+    val currentChecked by rememberUpdatedState(checked)
+    val currentEnabled by rememberUpdatedState(enabled)
+    val currentOnCheckedChange by rememberUpdatedState(onCheckedChange)
+    LaunchedEffect(checked, gestureRevision.intValue, enabled) {
         if (!isFirstComposition.value) {
             if (checked) {
                 haptics.performHapticFeedback(HapticFeedbackType.ToggleOn)
@@ -167,10 +171,7 @@ fun StyledSwitch(
                                 animatedFraction.snapTo(newFraction)
                             }
                             totalDrag.floatValue += abs(delta)
-                            val newChecked = newFraction >= 0.5f
-                            if (newChecked != checked) {
-                                onCheckedChange(newChecked)
-                            }
+
                             if ((oldFraction < 0.5f && newFraction >= 0.5f) || (oldFraction >= 0.5f && newFraction < 0.5f)) {
                                 haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
                             }
@@ -185,24 +186,13 @@ fun StyledSwitch(
                         }
                     },
                     onDragStopped = {
-                        scope.launch {
-                            if (totalDrag.floatValue < tapThreshold) {
-                                val newChecked = !checked
-                                onCheckedChange(newChecked)
-                                val snappedFraction = if (newChecked) 1f else 0f
-                                coroutineScope {
-                                    launch { progressAnimation.animateTo(0f, progressAnimationSpec) }
-                                    launch { animatedFraction.animateTo(snappedFraction, progressAnimationSpec) }
-                                }
-                            } else {
-                                val snappedFraction = if (animatedFraction.value >= 0.5f) 1f else 0f
-                                onCheckedChange(snappedFraction >= 0.5f)
-                                coroutineScope {
-                                    launch { progressAnimation.animateTo(0f, progressAnimationSpec) }
-                                    launch { animatedFraction.animateTo(snappedFraction, progressAnimationSpec) }
-                                }
-                            }
-                        }
+                        val requested = if (totalDrag.floatValue < tapThreshold) !currentChecked
+                            else animatedFraction.value >= 0.5f
+                        if (currentEnabled && requested != currentChecked) currentOnCheckedChange(requested)
+                        // Reconcile even when a dialog is cancelled or no peer report arrives.
+                        // Never leave the thumb at an unconfirmed requested position.
+                        gestureRevision.intValue++
+                        scope.launch { progressAnimation.animateTo(0f, progressAnimationSpec) }
                     }
                 ) else Modifier)
                 .drawBackdrop(

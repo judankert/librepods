@@ -66,6 +66,8 @@ internal class ConnectionSessionGuard {
 
     @Synchronized fun isCurrent(generation: Long): Boolean = active == generation
 
+    @Synchronized fun currentGeneration(): Long? = active
+
     fun invalidate(generation: Long): Boolean {
         val socket: Closeable?
         synchronized(this) {

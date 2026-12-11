@@ -1,5 +1,9 @@
 <resources xmlns:tools="http://schemas.android.com/tools" tools:ignore="MissingTranslation">
     <string name="app_name" translatable="false">LibrePods</string>
+
+    <string name="device_state_unknown">Unknown</string>
+    <string name="control_command_send_failed">Could not send the setting to AirPods.</string>
+    <string name="control_command_not_confirmed">AirPods did not confirm the setting change. Try again.</string>
     <string name="app_description">Liberate your AirPods from Apple\'s ecosystem.</string>
     <string name="app_widget_description">See your AirPods battery status right from your home screen!</string>
     <string name="accessibility">Accessibility</string>
@@ -297,4 +301,18 @@
     <string name="privacy_policy">Privacy Policy</string>
     <string name="i_agree">I agree</string>
     <string name="compatibility_check_bypassed">Compatibility check bypassed. Are you sure your device is compatible?</string>
+    <string name="att_settings_loading">Waiting for hearing settings from AirPods…</string>
+    <string name="att_settings_saving">Waiting for AirPods to acknowledge the change…</string>
+    <string name="att_settings_retry">Retry hearing settings</string>
+    <string name="hearing_control_disconnected">AirPods disconnected.</string>
+    <string name="hearing_control_unknown">Loading status; you can explicitly request Hearing Aid ON.</string>
+    <string name="hearing_control_peer_on">Peer status: ON.</string>
+    <string name="hearing_control_peer_off">Peer status: OFF.</string>
+    <string name="hearing_control_sending">Sending command…</string>
+    <string name="hearing_control_sent">Command sent; waiting for a status reply.</string>
+    <string name="hearing_control_confirmed">Confirmed by AirPods.</string>
+    <string name="hearing_control_no_status_reply">Command sent; no status reply received.</string>
+    <string name="hearing_control_partial_send_failed">Only part of the Hearing Aid command was sent; retry.</string>
+    <string name="hearing_control_send_failed">Command could not be sent; retry.</string>
+    <string name="hearing_control_swipe_status_received">Swipe amplification status received from AirPods.</string>
 </resources>

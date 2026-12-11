@@ -75,7 +75,7 @@ android {
             if (releaseSigningAvailable) {
                 signingConfig = signingConfigs.getByName("release")
             }
-            versionNameSuffix = "-stability-oneplus-20260930-debug"
+            versionNameSuffix = "-refined-hearing-stability-oneplus-20261002-debug"
             defaultConfig {
                 minSdk = 33
             }

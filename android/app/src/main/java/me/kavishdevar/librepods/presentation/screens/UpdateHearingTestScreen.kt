@@ -62,10 +62,12 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import me.kavishdevar.librepods.R
+import me.kavishdevar.librepods.presentation.components.AttSettingsContainer
 import me.kavishdevar.librepods.bluetooth.ATTHandles
 import me.kavishdevar.librepods.data.HearingAidSettings
+import me.kavishdevar.librepods.data.AttSettingsEdit
 import me.kavishdevar.librepods.data.parseHearingAidSettingsResponse
 import me.kavishdevar.librepods.data.sendHearingAidSettings
 import me.kavishdevar.librepods.presentation.theme.DesignSystem
@@ -80,20 +82,18 @@ private const val TAG = "UpdateHearingTestScreen"
 @Composable
 fun UpdateHearingTestRoute(viewModel: AirPodsViewModel) {
     val state by viewModel.uiState.collectAsState()
+    LaunchedEffect(viewModel, state.isLocallyConnected) { viewModel.requestAttSettings() }
+    val generation = state.attGeneration
     val m3eEnabled = LocalDesignSystem.current == DesignSystem.Material
     val topPadding = if (m3eEnabled) 0.dp else WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + 84.dp
     val bottomPadding = if (m3eEnabled) 0.dp else WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + 12.dp
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(MaterialTheme.colorScheme.surfaceContainer)
-    ) {
+    AttSettingsContainer(writing = state.attWriteInProgress) {
         UpdateHearingTestScreen(
             state = state,
             topPadding = topPadding,
             bottomPadding = bottomPadding,
-            setATTCharacteristicValue = viewModel::setATTCharacteristicValue
+            setATTCharacteristicValue = { handle, value -> viewModel.setATTCharacteristicValue(handle, value, generation) }
         )
     }
 }
@@ -144,8 +144,11 @@ fun UpdateHearingTestScreen(
             mutableStateOf(FloatArray(8))
         }
 
-        val debounceJob = remember { mutableStateOf<Job?>(null) }
-        val initialized = rememberSaveable { mutableStateOf(false) }
+        val initialized = remember { mutableStateOf(false) }
+        val userEdit = remember { mutableStateOf<AttSettingsEdit?>(null) }
+        fun markEdited() {
+            userEdit.value = AttSettingsEdit(state.attGeneration, (userEdit.value?.revision ?: 0) + 1)
+        }
 
         val hearingAidSettings = remember {
             mutableStateOf(
@@ -167,8 +170,13 @@ fun UpdateHearingTestScreen(
             )
         }
 
-        LaunchedEffect(state.hearingAidData) {
+        LaunchedEffect(state.hearingAidData, state.attGeneration, state.attReady) {
+            if (!state.attReady) {
+                initialized.value = false
+                return@LaunchedEffect
+            }
             val parsed = parseHearingAidSettingsResponse(state.hearingAidData)
+            initialized.value = parsed != null
             if (parsed != null) {
                 leftEQ.value = parsed.leftEQ.copyOf()
                 rightEQ.value = parsed.rightEQ.copyOf()
@@ -185,17 +193,8 @@ fun UpdateHearingTestScreen(
             }
         }
 
-        LaunchedEffect(
-            leftEQ.value,
-            rightEQ.value,
-            conversationBoostEnabled.value,
-            leftAmplification.floatValue,
-            rightAmplification.floatValue,
-            tone.floatValue,
-            ambientNoiseReduction.floatValue,
-            ownVoiceAmplification.floatValue
-        ) {
-            if (!initialized.value) return@LaunchedEffect
+        LaunchedEffect(userEdit.value, state.attGeneration, state.attReady) {
+            if (userEdit.value?.canSend(state.attGeneration, state.attReady, initialized.value) != true) return@LaunchedEffect
             hearingAidSettings.value = HearingAidSettings(
                 leftEQ = leftEQ.value,
                 rightEQ = rightEQ.value,
@@ -211,8 +210,11 @@ fun UpdateHearingTestScreen(
                 balance = 0.5f + (rightAmplification.floatValue - leftAmplification.floatValue) / 2,
                 ownVoiceAmplification = ownVoiceAmplification.floatValue
             )
-            Log.d(TAG, "Updated settings: ${hearingAidSettings.value}")
-            sendHearingAidSettings(state.hearingAidData, hearingAidSettings.value, debounceJob, setATTCharacteristicValue)
+            val settings = hearingAidSettings.value
+            val currentData = state.hearingAidData.copyOf()
+            delay(100)
+            Log.d(TAG, "event=user_edit sid=${state.attGeneration} length=${currentData.size}")
+            sendHearingAidSettings(currentData, settings, setATTCharacteristicValue)
         }
 
         val frequencies =
@@ -251,6 +253,7 @@ fun UpdateHearingTestScreen(
                     style = MaterialTheme.typography.labelSmall
                 )
                 OutlinedTextField(
+                    enabled = state.attReady && initialized.value,
                     value = leftEQ.value[index].toString(),
                     onValueChange = { newValue ->
                         val parsed = newValue.toFloatOrNull()
@@ -258,7 +261,7 @@ fun UpdateHearingTestScreen(
                             val newArray = leftEQ.value.copyOf()
                             newArray[index] = parsed
                             leftEQ.value = newArray
-                            Log.d(TAG, "Left EQ updated at index $index to $parsed")
+                            markEdited()
                         }
                     },
 //                        label = { Text("Value", fontSize = 14.sp, fontFamily = FontFamily(Font(R.font.sf_pro))) },
@@ -270,6 +273,7 @@ fun UpdateHearingTestScreen(
                     modifier = Modifier.weight(1f)
                 )
                 OutlinedTextField(
+                    enabled = state.attReady && initialized.value,
                     value = rightEQ.value[index].toString(),
                     onValueChange = { newValue ->
                         val parsed = newValue.toFloatOrNull()
@@ -277,7 +281,7 @@ fun UpdateHearingTestScreen(
                             val newArray = rightEQ.value.copyOf()
                             newArray[index] = parsed
                             rightEQ.value = newArray
-                            Log.d(TAG, "Right EQ updated at index $index to $parsed")
+                            markEdited()
                         }
                     },
 //                        label = { Text("Value", fontSize = 14.sp, fontFamily = FontFamily(Font(R.font.sf_pro))) },

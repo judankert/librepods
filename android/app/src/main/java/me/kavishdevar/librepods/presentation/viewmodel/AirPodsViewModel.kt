@@ -25,6 +25,8 @@ import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.widget.Toast
+import android.util.Log
+import me.kavishdevar.librepods.utils.AttDiagnostics
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -32,15 +34,27 @@ import androidx.core.content.edit
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import android.os.SystemClock
+import me.kavishdevar.librepods.data.HearingAidOperation
+import me.kavishdevar.librepods.data.HearingAidOperationState
+import me.kavishdevar.librepods.data.SwipeAmplificationOperation
+import me.kavishdevar.librepods.data.SwipeAmplificationOperationState
+import me.kavishdevar.librepods.data.peerEnabled
 import me.kavishdevar.librepods.BuildConfig
+import me.kavishdevar.librepods.R
 import me.kavishdevar.librepods.billing.BillingManager
 import me.kavishdevar.librepods.bluetooth.AACPManager
 import me.kavishdevar.librepods.bluetooth.AACPManager.Companion.ControlCommandIdentifiers
-import me.kavishdevar.librepods.bluetooth.ATTCCCDHandles
 import me.kavishdevar.librepods.bluetooth.ATTHandles
 import me.kavishdevar.librepods.bluetooth.BluetoothConnectionManager
 import me.kavishdevar.librepods.data.AirPodsInstance
@@ -51,10 +65,12 @@ import me.kavishdevar.librepods.data.BatteryComponent
 import me.kavishdevar.librepods.data.BatteryStatus
 import me.kavishdevar.librepods.data.Capability
 import me.kavishdevar.librepods.data.ControlCommandRepository
+import me.kavishdevar.librepods.data.ListeningModeSelection
 import me.kavishdevar.librepods.data.CustomEq
 import me.kavishdevar.librepods.data.StemAction
 import me.kavishdevar.librepods.data.XposedRemotePrefProvider
 import me.kavishdevar.librepods.services.AirPodsService
+import java.util.concurrent.atomic.AtomicInteger
 
 @Suppress("ArrayInDataClass")
 data class AirPodsUiState(
@@ -66,6 +82,7 @@ data class AirPodsUiState(
     val capabilities: Set<Capability> = emptySet(),
 
     val controlStates: Map<ControlCommandIdentifiers, ByteArray> = emptyMap(),
+    val listeningModeEditPending: Boolean = false,
     val offListeningMode: Boolean = true,
 
     val battery: List<Battery> = emptyList(),
@@ -92,6 +109,13 @@ data class AirPodsUiState(
     val loudSoundReductionEnabled: Boolean = false,
     val transparencyData: ByteArray = byteArrayOf(),
     val hearingAidData: ByteArray = byteArrayOf(),
+    val attGeneration: Long = 0,
+    val attReady: Boolean = false,
+    val attError: String? = null,
+    val attWriteInProgress: Boolean = false,
+    val hearingOperation: HearingAidOperationState = HearingAidOperationState(),
+    val swipeAmplificationOperation: SwipeAmplificationOperationState = SwipeAmplificationOperationState(),
+    val hearingReadbackMessage: String? = null,
 
     val isPremium: Boolean = false,
     val vendorIdHook: Boolean = false,
@@ -198,6 +222,15 @@ class AirPodsViewModel(
         private set
 
     fun init(service: AirPodsService, controlRepo: ControlCommandRepository, sharedPreferences: SharedPreferences, appContext: Context) {
+        if (::controlRepo.isInitialized) {
+            listeners.forEach { (id, listener) -> this.controlRepo.remove(id, listener) }
+            listeners.clear()
+            this.service.aacpManager.customEqCallback = null
+            this.appContext.unregisterReceiver(broadcastReceiver)
+        }
+        listeningModeSelection.reset()
+        _uiState.update { it.copy(listeningModeEditPending = false) }
+        resetHearingOperation()
         this.service = service
         this.controlRepo = controlRepo
         this.sharedPreferences = sharedPreferences
@@ -210,12 +243,12 @@ class AirPodsViewModel(
         observeAACP()
         loadCurrentStatus()
         loadEq()
-        loadATT()
         observeATT()
         observeSharedPreferences()
         observeBilling()
         if (isDemoMode) activateDemoMode()
         isReady = true
+        requestHearingStatus()
     }
 
     private val _uiState = MutableStateFlow(AirPodsUiState())
@@ -223,6 +256,136 @@ class AirPodsViewModel(
     val uiState: StateFlow<AirPodsUiState> = _uiState
 
     private var isDemoMode = false
+    private var attObservation: Job? = null
+    private val pendingAttWrites = AtomicInteger()
+    private val listeningModeSelection = ListeningModeSelection()
+    private val hearingOperation = HearingAidOperation()
+    private var hearingTimeout: Job? = null
+    private val swipeAmplificationOperation = SwipeAmplificationOperation()
+    private var swipeAmplificationTimeout: Job? = null
+    private var hearingStatusRequest: Job? = null
+    private var lastHearingStatusRequest = Long.MIN_VALUE
+    private val hearingWriteMutex = Mutex()
+
+    private fun publishHearingOperation() {
+        val snapshot = hearingOperation.snapshot()
+        _uiState.update { it.copy(hearingOperation = snapshot) }
+    }
+
+    private fun publishSwipeAmplificationOperation() {
+        val snapshot = swipeAmplificationOperation.snapshot()
+        _uiState.update { it.copy(swipeAmplificationOperation = snapshot) }
+    }
+
+    private fun logHearingOperation(event: String) {
+        val snapshot = hearingOperation.snapshot()
+        AttDiagnostics.record("HearingControl", "event=$event operation=hearing version=${snapshot.version} target=${snapshot.requestedTarget} outcome=${snapshot.outcome} pending=${snapshot.pending}")
+    }
+
+    private fun logSwipeOperation(event: String) {
+        val snapshot = swipeAmplificationOperation.snapshot()
+        AttDiagnostics.record("HearingControl", "event=$event operation=swipe version=${snapshot.version} target=${snapshot.requestedTarget} outcome=${snapshot.outcome} pending=${snapshot.pending}")
+    }
+
+    private fun resetHearingOperation() {
+        hearingTimeout?.cancel()
+        hearingStatusRequest?.cancel()
+        lastHearingStatusRequest = Long.MIN_VALUE
+        hearingOperation.reset()
+        publishHearingOperation()
+        swipeAmplificationTimeout?.cancel()
+        swipeAmplificationOperation.reset()
+        publishSwipeAmplificationOperation()
+        logHearingOperation("connection_reset")
+        logSwipeOperation("connection_reset")
+        _uiState.update { it.copy(hearingReadbackMessage = null) }
+    }
+
+    /** Existing subscription request, bounded across init/connection/screen entry. */
+    fun requestHearingStatus(preloadSettings: Boolean = true) {
+        if (isDemoMode || !::service.isInitialized || !_uiState.value.isLocallyConnected) return
+        if (hearingStatusRequest?.isActive == true) return
+        hearingStatusRequest = viewModelScope.launch {
+            val now = SystemClock.elapsedRealtime()
+            if (lastHearingStatusRequest != Long.MIN_VALUE) {
+                delay((1000L - (now - lastHearingStatusRequest)).coerceAtLeast(0L))
+            }
+            if (!_uiState.value.isLocallyConnected) return@launch
+            lastHearingStatusRequest = SystemClock.elapsedRealtime()
+            service.aacpManager.sendNotificationRequest()
+            if (preloadSettings) requestAttSettings()
+        }
+    }
+
+    /** An explicit action is permitted even when the initial peer status is unknown. */
+    fun requestHearingAid(target: Boolean): Boolean {
+        val connected = _uiState.value.isLocallyConnected &&
+            (isDemoMode || BluetoothConnectionManager.aacpSocket?.isConnected == true)
+        val version = hearingOperation.request(target, connected) ?: return false
+        publishHearingOperation()
+        logHearingOperation("requested")
+        val value = if (target) 0x01.toByte() else 0x02.toByte()
+        val aidSent: Boolean
+        val assistSent: Boolean
+        hearingOperation.sendStarted(version, isAid = true)
+        logHearingOperation("aid_send_started")
+        if (isDemoMode) {
+            setControlCommandValue(ControlCommandIdentifiers.HEARING_AID, byteArrayOf(0x01, value))
+            hearingOperation.observed(true, target)
+            hearingOperation.sendStarted(version, isAid = false)
+            setControlCommandByte(ControlCommandIdentifiers.HEARING_ASSIST_CONFIG, value)
+            hearingOperation.observed(false, target)
+            aidSent = true
+            assistSent = true
+        } else {
+            aidSent = controlRepo.setValue(ControlCommandIdentifiers.HEARING_AID, byteArrayOf(0x01, value))
+            hearingOperation.sendStarted(version, isAid = false)
+            logHearingOperation("assist_send_started")
+            assistSent = controlRepo.setValue(ControlCommandIdentifiers.HEARING_ASSIST_CONFIG, byteArrayOf(value))
+        }
+        AttDiagnostics.record("HearingControl", "event=send_completed operation=hearing version=$version aidSent=$aidSent assistSent=$assistSent")
+        hearingOperation.sent(version, aidSent, assistSent)
+        publishHearingOperation()
+        logHearingOperation("send_settled")
+        requestHearingStatus(preloadSettings = false)
+        hearingTimeout?.cancel()
+        hearingTimeout = viewModelScope.launch {
+            delay(2000)
+            if (hearingOperation.expire(version)) {
+                publishHearingOperation()
+                logHearingOperation("status_timeout")
+            }
+        }
+        return true
+    }
+
+    fun requestSwipeAmplification(target: Boolean): Boolean {
+        val connected = _uiState.value.isLocallyConnected &&
+            (isDemoMode || BluetoothConnectionManager.aacpSocket?.isConnected == true)
+        val version = swipeAmplificationOperation.request(target, connected) ?: return false
+        publishSwipeAmplificationOperation()
+        logSwipeOperation("requested")
+        swipeAmplificationOperation.sendStarted(version)
+        val success = if (isDemoMode) {
+            setControlCommandBoolean(ControlCommandIdentifiers.HPS_GAIN_SWIPE, target)
+            swipeAmplificationOperation.observed(target)
+            true
+        } else controlRepo.setValue(ControlCommandIdentifiers.HPS_GAIN_SWIPE,
+            byteArrayOf(if (target) 0x01 else 0x02))
+        AttDiagnostics.record("HearingControl", "event=send_completed operation=swipe version=$version success=$success")
+        swipeAmplificationOperation.sent(version, success)
+        publishSwipeAmplificationOperation()
+        logSwipeOperation("send_settled")
+        swipeAmplificationTimeout?.cancel()
+        swipeAmplificationTimeout = viewModelScope.launch {
+            delay(2000)
+            if (swipeAmplificationOperation.expire(version)) {
+                publishSwipeAmplificationOperation()
+                logSwipeOperation("status_timeout")
+            }
+        }
+        return true
+    }
 
     private val listeners =
         mutableMapOf<ControlCommandIdentifiers, AACPManager.ControlCommandListener>()
@@ -322,12 +485,15 @@ class AirPodsViewModel(
                 val action = intent?.action ?: return
                 if (!isDemoMode) when (action) {
                     AirPodsNotifications.AIRPODS_L2CAP_CONNECTED -> {
+                        resetHearingOperation()
                         _uiState.update {
                             it.copy(isLocallyConnected = true)
                         }
+                        requestHearingStatus()
                     }
 
                     AirPodsNotifications.AIRPODS_DISCONNECTED -> {
+                        resetHearingOperation()
                         _uiState.update {
                             it.copy(isLocallyConnected = false)
                         }
@@ -356,6 +522,7 @@ class AirPodsViewModel(
 
         val filter = IntentFilter().apply {
             addAction(AirPodsNotifications.AIRPODS_CONNECTED)
+            addAction(AirPodsNotifications.AIRPODS_L2CAP_CONNECTED)
             addAction(AirPodsNotifications.AIRPODS_DISCONNECTED)
             addAction(AirPodsNotifications.BATTERY_DATA)
             addAction(AirPodsNotifications.EQ_DATA)
@@ -370,10 +537,15 @@ class AirPodsViewModel(
     fun setControlCommandValue(
         identifier: ControlCommandIdentifiers, value: ByteArray
     ) {
-        if (!isDemoMode) controlRepo.setValue(identifier, value)
+        if (!isDemoMode) {
+            if (!controlRepo.setValue(identifier, value)) {
+                Toast.makeText(appContext, R.string.control_command_send_failed, Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
         _uiState.update {
             it.copy(
-                controlStates = it.controlStates + (identifier to value)
+                controlStates = it.controlStates + (identifier to value.copyOf())
             )
         }
     }
@@ -399,14 +571,45 @@ class AirPodsViewModel(
     }
 
     fun observeControl(identifier: ControlCommandIdentifiers) {
-        val listener = controlRepo.observe(identifier) { value ->
+        listeners.remove(identifier)?.let { controlRepo.remove(identifier, it) }
+        val listener = controlRepo.observeWithFreshness(identifier) { value, fromPeer ->
+            if (identifier == ControlCommandIdentifiers.HEARING_AID ||
+                identifier == ControlCommandIdentifiers.HEARING_ASSIST_CONFIG) {
+                if (value == null && fromPeer) resetHearingOperation()
+                else if (value != null && fromPeer) {
+                    hearingOperation.observed(identifier == ControlCommandIdentifiers.HEARING_AID,
+                        peerEnabled(value, if (identifier == ControlCommandIdentifiers.HEARING_AID) 1 else 0))
+                    publishHearingOperation()
+                    AttDiagnostics.record("HearingControl", "event=peer_status operation=hearing field=${identifier.name} value=${peerEnabled(value, if (identifier == ControlCommandIdentifiers.HEARING_AID) 1 else 0)}")
+                    logHearingOperation("peer_reconciled")
+                }
+            }
+            if (identifier == ControlCommandIdentifiers.HPS_GAIN_SWIPE && fromPeer) {
+                if (value == null) resetHearingOperation()
+                else {
+                    swipeAmplificationOperation.observed(peerEnabled(value))
+                    publishSwipeAmplificationOperation()
+                    AttDiagnostics.record("HearingControl", "event=peer_status operation=swipe value=${peerEnabled(value)}")
+                    logSwipeOperation("peer_reconciled")
+                }
+            }
+            if (identifier == ControlCommandIdentifiers.LISTENING_MODE_CONFIGS) {
+                if (value == null) {
+                    listeningModeSelection.reset()
+                    _uiState.update { it.copy(listeningModeEditPending = false) }
+                } else if (value.isNotEmpty() && listeningModeSelection.confirm(value[0].toInt() and 0xFF)) {
+                    sharedPreferences.edit { putInt("long_press_byte", value[0].toInt() and 0xFF) }
+                    _uiState.update { it.copy(listeningModeEditPending = false) }
+                }
+            }
             _uiState.update { state ->
+                if (value == null) return@update state.copy(controlStates = state.controlStates - identifier)
                 val current = state.controlStates[identifier]
                 if (current?.contentEquals(value) == true) return@update state
 
                 if (identifier == ControlCommandIdentifiers.DYNAMIC_END_OF_CHARGE) {
                     state.copy(
-                        dynamicEndOfCharge = value[0] == 0x01.toByte(),
+                        dynamicEndOfCharge = value.getOrNull(0) == 0x01.toByte(),
                         controlStates = state.controlStates + (identifier to value)
                     )
                 } else {
@@ -641,67 +844,86 @@ class AirPodsViewModel(
     }
 
     fun setATTCharacteristicValue(handle: ATTHandles, value: ByteArray) {
-        when (handle) {
-            // ideally should be using a different viewmodel for ATT based things because there are a lot of values, and I am not going to add all to this state, but there's loudsoundreduction.
-            ATTHandles.LOUD_SOUND_REDUCTION -> {
-                _uiState.value = _uiState.value.copy(loudSoundReductionEnabled = value[0].toInt() == 0x01)
+        setATTCharacteristicValue(handle, value, _uiState.value.attGeneration)
+    }
+
+    fun setATTCharacteristicValue(handle: ATTHandles, value: ByteArray, generation: Long) {
+        val payload = value.copyOf()
+        viewModelScope.launch {
+            if (isDemoMode) return@launch
+            if (!_uiState.value.attReady || generation != _uiState.value.attGeneration) {
+                val message = "Hearing settings unavailable; reconnect the AirPods."
+                AttDiagnostics.record("ATTUi", "event=write_rejected sid=$generation handle=${handle.name} length=${payload.size} ready=${_uiState.value.attReady}")
+                _uiState.update { it.copy(attError = message) }
+                Toast.makeText(appContext, message, Toast.LENGTH_SHORT).show()
+                return@launch
             }
-            ATTHandles.HEARING_AID -> {
-                _uiState.value = _uiState.value.copy(hearingAidData = value)
-            }
-            ATTHandles.TRANSPARENCY -> {
-                _uiState.value = _uiState.value.copy(transparencyData = value)
-            }
-        }
-        viewModelScope.launch(Dispatchers.IO) {
+            pendingAttWrites.incrementAndGet()
+            _uiState.update { it.copy(attWriteInProgress = true, attError = null) }
+            AttDiagnostics.record("ATTUi", "event=write_requested sid=$generation handle=${handle.name} length=${payload.size}")
             try {
-                service.attManager.writeCharacteristic(handle, value)
+                val success = if (handle == ATTHandles.HEARING_AID) {
+                    hearingWriteMutex.withLock {
+                        val result = withContext(Dispatchers.IO) {
+                            service.attManager.writeHearingAidWithReadback(payload, generation)
+                        }
+                        if (_uiState.value.attGeneration == generation && _uiState.value.attReady &&
+                            service.attManager.state.value.connected) {
+                            _uiState.update { it.copy(hearingReadbackMessage = result.message) }
+                        }
+                        result.outcome == me.kavishdevar.librepods.bluetooth.HearingAidReadbackOutcome.CONFIRMED
+                    }
+                } else withContext(Dispatchers.IO) {
+                    service.attManager.writeCharacteristic(
+                        handle, payload, origin = "viewmodel", expectedGeneration = generation
+                    )
+                }
+                AttDiagnostics.record("ATTUi", "event=write_completed sid=$generation handle=${handle.name} acknowledged=$success")
+                if (!success && handle != ATTHandles.HEARING_AID && _uiState.value.attGeneration == generation) {
+                    val message = service.attManager.state.value.error ?: "AirPods did not acknowledge the settings change."
+                    _uiState.update { it.copy(attError = message) }
+                    Toast.makeText(appContext, message, Toast.LENGTH_SHORT).show()
+                }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                e.printStackTrace()
+                AttDiagnostics.record("ATTUi", "event=write_exception sid=$generation handle=${handle.name}", e)
+                if (_uiState.value.attGeneration == generation) {
+                    _uiState.update { it.copy(attError = "Settings write failed: ${e.javaClass.simpleName}: ${e.message}") }
+                    Toast.makeText(appContext, "Settings write failed; see diagnostic log.", Toast.LENGTH_SHORT).show()
+                }
+            } finally {
+                val remaining = pendingAttWrites.decrementAndGet()
+                _uiState.update { it.copy(attWriteInProgress = remaining > 0) }
             }
         }
     }
 
-    fun loadATT() {
-        val loudSoundReduction = service.attManager.getCharacteristic(ATTHandles.LOUD_SOUND_REDUCTION) ?: byteArrayOf()
-        val loudSoundReductionEnabled = if (loudSoundReduction.isNotEmpty()) {
-            loudSoundReduction[0].toInt() == 1
-        } else false
-        val hearingAidData = service.attManager.getCharacteristic(ATTHandles.HEARING_AID) ?: byteArrayOf()
-        val transparencyData = service.attManager.getCharacteristic(ATTHandles.TRANSPARENCY) ?: byteArrayOf()
-        _uiState.update {
-            it.copy(
-                loudSoundReductionEnabled = loudSoundReductionEnabled,
-                transparencyData = transparencyData,
-                hearingAidData = hearingAidData
-            )
+    fun requestAttSettings() {
+        if (isDemoMode || !::service.isInitialized) return
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { service.ensureAttConnection("settings-screen") }
         }
     }
 
     fun observeATT() {
-        viewModelScope.launch(Dispatchers.IO) {
-            service.attManager.enableNotification(ATTCCCDHandles.HEARING_AID)
-            service.attManager.enableNotification(ATTCCCDHandles.TRANSPARENCY)
-        }
-        service.attManager.setOnNotificationReceived { handle, value ->
-            when (handle) {
-                ATTHandles.LOUD_SOUND_REDUCTION.value.toByte() -> {
-                    val loudSoundReductionEnabled = if (value.isNotEmpty()) {
-                        value[0].toInt() == 1
-                    } else false
-                    _uiState.update {
-                        it.copy(loudSoundReductionEnabled = loudSoundReductionEnabled)
-                    }
-                }
-                ATTHandles.HEARING_AID.value.toByte() -> {
-                    _uiState.update {
-                        it.copy(hearingAidData = value)
-                    }
-                }
-                ATTHandles.TRANSPARENCY.value.toByte() -> {
-                    _uiState.update {
-                        it.copy(transparencyData = value)
-                    }
+        attObservation?.cancel()
+        attObservation = viewModelScope.launch {
+            service.attManager.state.collect { snapshot ->
+                if (isDemoMode) return@collect
+                val hearing = if (snapshot.ready) snapshot.characteristics[ATTHandles.HEARING_AID] ?: byteArrayOf() else byteArrayOf()
+                val transparency = if (snapshot.ready) snapshot.characteristics[ATTHandles.TRANSPARENCY] ?: byteArrayOf() else byteArrayOf()
+                AttDiagnostics.record("ATTUi", "event=state_observed sid=${snapshot.generation} connected=${snapshot.connected} ready=${snapshot.ready} hearingLength=${hearing.size} transparencyLength=${transparency.size} error=${snapshot.error}")
+                _uiState.update {
+                    it.copy(
+                        attGeneration = snapshot.generation,
+                        hearingReadbackMessage = if (it.attGeneration != snapshot.generation || !snapshot.connected) null else it.hearingReadbackMessage,
+                        attReady = snapshot.ready,
+                        attError = snapshot.error,
+                        loudSoundReductionEnabled = snapshot.ready && snapshot.characteristics[ATTHandles.LOUD_SOUND_REDUCTION]?.getOrNull(0) == 1.toByte(),
+                        hearingAidData = if (it.hearingAidData.contentEquals(hearing)) it.hearingAidData else hearing.copyOf(),
+                        transparencyData = if (it.transparencyData.contentEquals(transparency)) it.transparencyData else transparency.copyOf()
+                    )
                 }
             }
         }
@@ -744,28 +966,32 @@ class AirPodsViewModel(
         }
     }
 
-    private fun countEnabledModes(byteValue: Int): Int {
-        var count = 0
-        if ((byteValue and 0x01) != 0) count++
-        if ((byteValue and 0x02) != 0) count++
-        if ((byteValue and 0x04) != 0) count++
-        if ((byteValue and 0x08) != 0) count++
-        return count
-    }
-
     fun toggleListeningMode(modeBit: Int) {
-        val currentByte = uiState.value.controlStates[ControlCommandIdentifiers.LISTENING_MODE_CONFIGS]?.get(0)?.toInt() ?: 0
-        val newValue = if ((currentByte and modeBit) != 0) {
-            val temp = currentByte and modeBit.inv()
-            if (countEnabledModes(temp) >= 2) temp else currentByte
+        val id = ControlCommandIdentifiers.LISTENING_MODE_CONFIGS
+        val currentByte = uiState.value.controlStates[id]?.getOrNull(0)?.toInt()?.and(0xFF)
+        val (token, newValue) = listeningModeSelection.request(currentByte, modeBit) ?: return
+        _uiState.update { it.copy(listeningModeEditPending = true) }
+        if (isDemoMode) {
+            setControlCommandByte(id, newValue.toByte())
+            listeningModeSelection.confirm(newValue)
+            _uiState.update { it.copy(listeningModeEditPending = false) }
+        } else if (!controlRepo.setValue(id, byteArrayOf(newValue.toByte()))) {
+            listeningModeSelection.expire(token)
+            _uiState.update { it.copy(listeningModeEditPending = false) }
+            Toast.makeText(appContext, R.string.control_command_send_failed, Toast.LENGTH_SHORT).show()
         } else {
-            currentByte or modeBit
+            viewModelScope.launch {
+                delay(3000)
+                if (listeningModeSelection.expire(token)) {
+                    _uiState.update { it.copy(listeningModeEditPending = false) }
+                    Toast.makeText(appContext, R.string.control_command_not_confirmed, Toast.LENGTH_SHORT).show()
+                }
+            }
         }
-        setControlCommandByte(ControlCommandIdentifiers.LISTENING_MODE_CONFIGS, newValue.toByte())
-        sharedPreferences.edit { putInt("long_press_byte", newValue) }
     }
 
     fun disconnect() {
+        resetHearingOperation()
         if (isDemoMode) {
             isDemoMode = false
             _uiState.update {

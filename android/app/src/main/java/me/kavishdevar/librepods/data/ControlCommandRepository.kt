@@ -35,19 +35,36 @@ class ControlCommandRepository(
     fun setValue(
         id: ControlCommandIdentifiers,
         value: ByteArray
-    ) {
-        aacpManager.sendControlCommand(id.value, value)
+    ): Boolean {
+        return aacpManager.sendControlCommand(id.value, value)
     }
 
 
     fun observe(
         identifier: ControlCommandIdentifiers,
-        onChange: (ByteArray) -> Unit
+        onChange: (ByteArray?) -> Unit
+    ): AACPManager.ControlCommandListener = observeWithFreshness(identifier) { value, _ ->
+        onChange(value)
+    }
+
+    /** Distinguish peer delivery/invalidation from cached or unavailable registration replay. */
+    fun observeWithFreshness(
+        identifier: ControlCommandIdentifiers,
+        onChange: (ByteArray?, Boolean) -> Unit
     ): AACPManager.ControlCommandListener {
 
         val listener = object : AACPManager.ControlCommandListener {
             override fun onControlCommandReceived(controlCommand: AACPManager.ControlCommand) {
-                onChange(controlCommand.value)
+                onChange(controlCommand.value, true)
+            }
+            override fun onControlCommandReplay(controlCommand: AACPManager.ControlCommand) {
+                onChange(controlCommand.value, false)
+            }
+            override fun onControlCommandReset() {
+                onChange(null, true)
+            }
+            override fun onControlCommandUnavailable() {
+                onChange(null, false)
             }
         }
 

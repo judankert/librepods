@@ -9,6 +9,23 @@ import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 
 class ConnectionSafetyTest {
+    @Test fun optionalChannelRetryCanCaptureOnlyTheLivePublishedGeneration() {
+        val guard = ConnectionSessionGuard()
+        assertNull(guard.currentGeneration())
+        val attempt = guard.beginAttempt()!!
+        assertNull(guard.currentGeneration())
+        assertTrue(guard.publish(attempt))
+        assertEquals(attempt, guard.currentGeneration())
+        assertTrue(guard.invalidate(attempt))
+        assertNull(guard.currentGeneration())
+        val next = guard.beginAttempt()!!
+        assertTrue(guard.publish(next))
+        assertEquals(next, guard.currentGeneration())
+        assertFalse(guard.isCurrent(attempt))
+        guard.shutdown()
+        assertNull(guard.currentGeneration())
+    }
+
     @Test fun onlyOneAttemptCanBeInFlightAndOnlyOwnerCanPublishOrFail() {
         val guard = ConnectionSessionGuard()
         val first = guard.beginAttempt()!!

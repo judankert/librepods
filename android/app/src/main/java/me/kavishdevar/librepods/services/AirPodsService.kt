@@ -79,6 +79,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -115,6 +117,7 @@ import me.kavishdevar.librepods.utils.GestureDetector
 import me.kavishdevar.librepods.utils.HeadTracking
 import me.kavishdevar.librepods.utils.AutoTransparencyController
 import me.kavishdevar.librepods.utils.BluetoothDiagnosticMonitor
+import me.kavishdevar.librepods.utils.AttDiagnostics
 import java.util.concurrent.atomic.AtomicLong
 import me.kavishdevar.librepods.utils.MediaController
 import me.kavishdevar.librepods.utils.SystemApisUtils
@@ -169,10 +172,94 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
     private var disconnectedBecauseReversed = false
     private var otherDeviceTookOver = false
 
+    private val notificationContentGate = NotificationContentGate()
+    private val headTrackingGate = HeadTrackingRequestGate()
+    private val trackingHandler = Handler(Looper.getMainLooper())
+    private val trackingCallbackToken = Any()
     private val diagnosticAttempts = AtomicLong()
     private val sessionGuard = ConnectionSessionGuard()
+    private val audioProfileGate = AudioProfileRequestGate<BluetoothDevice>()
+    private val audioProfileHandler = Handler(Looper.getMainLooper())
+    private val audioProfileCallbackToken = Any()
     private val connectionScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val attSetupMutex = Mutex()
     private var diagnosticMonitor: BluetoothDiagnosticMonitor? = null
+
+    /** Retry only the optional ATT bearer; never reconnect the primary AACP connection. */
+    suspend fun ensureAttConnection(origin: String) {
+        if (!attSetupMutex.tryLock()) {
+            AttDiagnostics.record("ATTSetup", "origin=$origin phase=already-in-progress")
+            return
+        }
+        var candidate: BluetoothSocket? = null
+        var connectionGeneration: Long? = null
+        var phase = "prerequisites"
+        try {
+            val primary = BluetoothConnectionManager.aacpSocket
+            val peer = device
+            val generation = sessionGuard.currentGeneration()
+            connectionGeneration = generation
+            fun current() = generation != null && sessionGuard.isCurrent(generation) &&
+                BluetoothConnectionManager.aacpSocket === primary
+            if (!::attManager.isInitialized) return
+            if (generation == null || primary?.isConnected != true || peer == null || !current()) {
+                attManager.reportSetupError("ATT setup requires an active AirPods connection.")
+                return
+            }
+            if (attManager.state.value.ready && attManager.state.value.error == null) return
+            val prefs = XposedRemotePrefProvider.create()
+            val available = prefs.isAvailable()
+            val enabled = available && prefs.getBoolean("vendor_id_hook", false)
+            AttDiagnostics.record("ATTSetup", "origin=$origin connection=$generation phase=prerequisites moduleAvailable=$available vendorHook=$enabled")
+            if (!available || !enabled) {
+                attManager.reportSetupError(if (!available) "ATT setup: root module service is not available yet. Retry when it is ready."
+                    else "ATT setup: the vendor-ID hook is disabled.")
+                return
+            }
+            var bearer = BluetoothConnectionManager.attSocket
+            if (bearer?.isConnected != true) {
+                bearer?.let { attManager.stopReader(it); runCatching { it.close() } }
+                phase = "socket-create"
+                val adapter = getSystemService(BluetoothManager::class.java).adapter
+                bearer = createBluetoothSocket(
+                    adapter, peer, ParcelUuid.fromString("00000000-0000-0000-0000-000000000000"), 31
+                )
+                candidate = bearer
+                if (!sessionGuard.trackActiveSocket(generation, bearer)) return
+                phase = "socket-connect"
+                AttDiagnostics.record("ATTSetup", "origin=$origin connection=$generation phase=$phase psm=31 timeoutMs=5000")
+                BlockingSocketConnect.connect(bearer, 5_000) { bearer.connect() }
+                if (!current()) return
+                BluetoothConnectionManager.attSocket = bearer
+                sessionGuard.clearPendingSocket(generation, bearer)
+            }
+            phase = "initialize"
+            if (!current()) return
+            val initialized = attManager.initializeSession(bearer, origin)
+            val state = attManager.state.value
+            AttDiagnostics.record("ATTSetup", "origin=$origin connection=$generation phase=completed initialized=$initialized sid=${state.generation} ready=${state.ready} error=${state.error}")
+            if (!current()) {
+                attManager.stopReader(bearer)
+                return
+            }
+            candidate = null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            AttDiagnostics.record("ATTSetup", "origin=$origin connection=$connectionGeneration phase=$phase-failed", e)
+            if (connectionGeneration?.let { sessionGuard.isCurrent(it) } == true) {
+                candidate?.let { attManager.stopReader(it) }
+                attManager.reportSetupError("ATT $phase failed: ${e.javaClass.simpleName}: ${e.message}")
+            }
+        } finally {
+            candidate?.let { owned ->
+                if (BluetoothConnectionManager.attSocket === owned) BluetoothConnectionManager.attSocket = null
+                runCatching { owned.close() }
+                connectionGeneration?.let { sessionGuard.clearPendingSocket(it, owned) }
+            }
+            attSetupMutex.unlock()
+        }
+    }
 
     private fun bluetoothTrace(message: String) {
         Log.d(TAG, "[DEBUG-BTTRACE] t=${SystemClock.elapsedRealtime()} service=${System.identityHashCode(this)} $message")
@@ -779,8 +866,12 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                         return
                     }
                     socketTrace("disconnect broadcast received originAttempt=${intent.getLongExtra("lp_diag_attempt", -1)} originReader=${intent.getIntExtra("lp_diag_reader", -1)}")
-                    if (originGeneration >= 0) sessionGuard.invalidate(originGeneration)
-                    device = null
+                    synchronized(audioProfileGate) {
+                        if (originGeneration >= 0) sessionGuard.invalidate(originGeneration)
+                        clearAudioProfileRequests()
+                        device = null
+                    }
+                    cancelHeadTrackingRequest()
 //                    isConnectedLocally = false
                     popupShown = false
                     updateNotificationContent(false)
@@ -1588,7 +1679,10 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
         if (preferences == null || key == null) return
 
         when (key) {
-            "name" -> config.deviceName = preferences.getString(key, "AirPods") ?: "AirPods"
+            "name" -> {
+                config.deviceName = preferences.getString(key, "AirPods") ?: "AirPods"
+                updateNotificationContent(true, config.deviceName, batteryNotification.getBattery())
+            }
             "mac_address" -> macAddress = preferences.getString(key, "") ?: ""
             "automatic_ear_detection" -> config.earDetectionEnabled =
                 preferences.getBoolean(key, true)
@@ -2162,10 +2256,17 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
     }
 
     @OptIn(ExperimentalMaterial3Api::class)
+    @Synchronized
     fun updateNotificationContent(
         connected: Boolean, airpodsName: String? = null, batteryList: List<Battery>? = null
     ) {
         val notificationManager = getSystemService(NotificationManager::class.java)
+        // Disconnect must win even when an old socket is still published.
+        if (!connected) {
+            notificationContentGate.clear()
+            notificationManager.cancel(2)
+            return
+        }
 
         val notificationIntent = Intent(this, MainActivity::class.java)
         val pendingIntent = PendingIntent.getActivity(
@@ -2209,6 +2310,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                         } ?: ""
                     }""").setContentIntent(pendingIntent).setCategory(Notification.CATEGORY_STATUS)
                     .setPriority(NotificationCompat.PRIORITY_LOW).setOngoing(true)
+                    .setOnlyAlertOnce(true)
 
             if (disconnectedBecauseReversed) {
                 updatedNotificationBuilder.addAction(
@@ -2221,6 +2323,11 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
             }
 
             val updatedNotification = updatedNotificationBuilder.build()
+            if (!notificationContentGate.changed(
+                    updatedNotification.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString(),
+                    updatedNotification.extras.getCharSequence(Notification.EXTRA_TEXT)?.toString(),
+                    disconnectedBecauseReversed
+                )) return
 
             notificationManager.notify(2, updatedNotification)
             notificationManager.cancel(1)
@@ -2587,8 +2694,11 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
     fun takeOver(
         takingOverFor: String,
         manualTakeOverAfterReversed: Boolean = false,
-        startHeadTrackingAgain: Boolean = false
+        trackingRequest: HeadTrackingRequestGate.Token? = null
     ) {
+        if (trackingRequest != null && !headTrackingGate.isCurrent(trackingRequest, sessionGuard.currentGeneration())) return
+        val takeoverSocket = BluetoothConnectionManager.aacpSocket
+        val takeoverGeneration = sessionGuard.currentGeneration()
         if (takingOverFor == "reverse") {
             aacpManager.sendControlCommand(
                 AACPManager.Companion.ControlCommandIdentifiers.OWNS_CONNECTION.value, 1
@@ -2604,16 +2714,16 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
             )
             otherDeviceTookOver = false
         }
-        val ownsConnection = aacpManager.getControlCommandStatus(AACPManager.Companion.ControlCommandIdentifiers.OWNS_CONNECTION)?.value?.get(0)?.toInt()
+        val ownsConnection = aacpManager.getControlCommandStatus(AACPManager.Companion.ControlCommandIdentifiers.OWNS_CONNECTION)?.value?.firstOrNull()?.toInt()
         Log.d(
             TAG, "owns connection: $ownsConnection"
         )
         if (BluetoothConnectionManager.aacpSocket?.isConnected == true) {
-            if (!XposedRemotePrefProvider.create().getBoolean("vendor_id_hook", false) || ownsConnection == 0) {
+            if (!XposedRemotePrefProvider.create().getBoolean("vendor_id_hook", false) || (ownsConnection == 0 && trackingRequest == null)) {
                 Log.d(TAG, "not taking over, vendorid is probably not set to apple")
                 return
             }
-            if (aacpManager.getControlCommandStatus(AACPManager.Companion.ControlCommandIdentifiers.OWNS_CONNECTION)?.value[0]?.toInt() != 1 || (aacpManager.audioSource?.mac != localMac && aacpManager.audioSource?.type != AACPManager.Companion.AudioSourceType.NONE)) {
+            if (ownsConnection != 1 || (aacpManager.audioSource?.mac != localMac && aacpManager.audioSource?.type != AACPManager.Companion.AudioSourceType.NONE)) {
                 if (disconnectedBecauseReversed) {
                     if (manualTakeOverAfterReversed) {
                         Log.d(TAG, "forcefully taking over despite reverse as user requested")
@@ -2654,16 +2764,15 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
 
                 CoroutineScope(Dispatchers.IO).launch {
                     delay(500) // a2dp takes time, and so does taking control + AirPods pause it for no reason after connecting
+                    if (takeoverGeneration == null || !sessionGuard.isCurrent(takeoverGeneration) ||
+                        BluetoothConnectionManager.aacpSocket !== takeoverSocket) return@launch
                     if (takingOverFor == "music") {
                         Log.d(TAG, "Resuming music after taking control")
                         MediaController.sendPlay(replayWhenPaused = true)
-                    } else if (startHeadTrackingAgain) {
-                        Log.d(TAG, "Starting head tracking again after taking control")
-                        Handler(Looper.getMainLooper()).postDelayed({
-                            startHeadTracking()
-                        }, 500)
                     }
                     delay(1000) // should ideally have a callback when it's taken over because for some reason android doesn't dispatch when it's paused
+                    if (takeoverGeneration == null || !sessionGuard.isCurrent(takeoverGeneration) ||
+                        BluetoothConnectionManager.aacpSocket !== takeoverSocket) return@launch
                     if (takingOverFor == "music") {
                         Log.d(TAG, "resuming again just in case")
                         MediaController.sendPlay(force = true)
@@ -2910,6 +3019,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                 aacpManager.sendNotificationRequest()
                 Log.d(TAG, "Requesting proximity keys")
                 aacpManager.sendRequestProximityKeys((AACPManager.Companion.ProximityKeyType.IRK.value + AACPManager.Companion.ProximityKeyType.ENC_KEY.value).toByte())
+                val trackingRevisionAtConnect = headTrackingGate.revision()
                 connectionScope.launch {
                     delay(200)
                     if (!sessionGuard.isCurrent(sessionGeneration) || BluetoothConnectionManager.aacpSocket !== socket) return@launch
@@ -2926,14 +3036,18 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                     delay(200)
                     if (!sessionGuard.isCurrent(sessionGeneration) || BluetoothConnectionManager.aacpSocket !== socket) return@launch
                     aacpManager.sendRequestProximityKeys((AACPManager.Companion.ProximityKeyType.IRK.value + AACPManager.Companion.ProximityKeyType.ENC_KEY.value).toByte())
-                    if (!handleIncomingCallOnceConnected) startHeadTracking() else handleIncomingCall()
+                    if (!handleIncomingCallOnceConnected) startHeadTracking(trackingRevisionAtConnect) else handleIncomingCall()
+                    val initialTrackingRequest = headTrackingGate.currentToken()
                     Handler(Looper.getMainLooper()).postDelayed({
                         if (!sessionGuard.isCurrent(sessionGeneration) || BluetoothConnectionManager.aacpSocket !== socket) return@postDelayed
                         aacpManager.sendPacket(aacpManager.createHandshakePacket())
                         aacpManager.sendSetFeatureFlagsPacket()
                         aacpManager.sendNotificationRequest()
                         aacpManager.sendRequestProximityKeys(AACPManager.Companion.ProximityKeyType.IRK.value)
-                        if (!handleIncomingCallOnceConnected) stopHeadTracking()
+                        synchronized(this@AirPodsService) {
+                            if (!handleIncomingCallOnceConnected && initialHeadTrackingProbe && initialTrackingRequest != null &&
+                                headTrackingGate.isCurrent(initialTrackingRequest, sessionGuard.currentGeneration())) stopHeadTracking()
+                        }
                     }, 5000)
 
                     sendBroadcast(
@@ -2967,11 +3081,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                                 val bytes = buffer.copyOfRange(0, bytesRead)
                                 val formattedHex = bytes.joinToString(" ") { "%02X".format(it) }
 //                                    CrossDevice.sendReceivedPacket(bytes)
-                                updateNotificationContent(
-                                    true,
-                                    sharedPreferences.getString("name", device.name),
-                                    batteryNotification.getBattery()
-                                )
+
 
                                 aacpManager.receivePacket(data)
 
@@ -3024,42 +3134,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                 // ATT is optional and runs outside the bounded primary AACP handshake.
                 connectionScope.launch {
                     if (!sessionGuard.isCurrent(sessionGeneration) || BluetoothConnectionManager.aacpSocket !== socket) return@launch
-                    var candidate: BluetoothSocket? = null
-                    try {
-                        val prefs = XposedRemotePrefProvider.create()
-                        if (!prefs.getBoolean("vendor_id_hook", false)) return@launch
-                        val attCandidate = createBluetoothSocket(
-                            adapter, device,
-                            ParcelUuid.fromString("00000000-0000-0000-0000-000000000000"), 31
-                        )
-                        candidate = attCandidate
-                        if (!sessionGuard.trackActiveSocket(sessionGeneration, attCandidate)) {
-                            runCatching { attCandidate.close() }
-                            return@launch
-                        }
-                        BlockingSocketConnect.connect(attCandidate, 5_000) { attCandidate.connect() }
-                        if (!sessionGuard.isCurrent(sessionGeneration) || BluetoothConnectionManager.aacpSocket !== socket) {
-                            runCatching { attCandidate.close() }
-                            sessionGuard.clearPendingSocket(sessionGeneration, attCandidate)
-                            return@launch
-                        }
-                        BluetoothConnectionManager.attSocket = attCandidate
-                        sessionGuard.clearPendingSocket(sessionGeneration, attCandidate)
-                        attManager.startReader(attCandidate)
-                        runCatching { attManager.readCharacteristic(ATTHandles.LOUD_SOUND_REDUCTION) }
-                        runCatching { attManager.readCharacteristic(ATTHandles.TRANSPARENCY) }
-                        runCatching { attManager.readCharacteristic(ATTHandles.HEARING_AID) }
-                    } catch (attError: Exception) {
-                        bluetoothTrace("attempt=$diagnosticAttempt optional ATT setup failed: ${attError.javaClass.simpleName}: ${attError.message}")
-                        candidate?.let { owned ->
-                            if (BluetoothConnectionManager.attSocket === owned) {
-                                BluetoothConnectionManager.attSocket = null
-                                attManager.stopReader(owned)
-                            }
-                            runCatching { owned.close() }
-                            sessionGuard.clearPendingSocket(sessionGeneration, owned)
-                        }
-                    }
+                    ensureAttConnection("service-attempt-$diagnosticAttempt")
                 }
             }
         } catch (e: Exception) {
@@ -3117,6 +3192,8 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
     }
 
     fun disconnectAirPods() {
+        cancelHeadTrackingRequest()
+        notificationContentGate.clear()
         if (BluetoothConnectionManager.aacpSocket == null) return
         socketTrace("disconnectAirPods closing AACP socket")
         try {
@@ -3223,140 +3300,109 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
     }
 
     fun disconnectAudio(context: Context, device: BluetoothDevice?) {
-        bluetoothTrace("disconnectAudio requested address=${device?.address} caller=${Throwable().stackTrace.take(6).joinToString { frame -> frame.methodName + ":" + frame.lineNumber }} privileged=${checkSelfPermission("android.permission.BLUETOOTH_PRIVILEGED")} modifyPhone=${checkSelfPermission("android.permission.MODIFY_PHONE_STATE")}")
-        val bluetoothAdapter = context.getSystemService(BluetoothManager::class.java).adapter
-        if (checkSelfPermission("android.permission.BLUETOOTH_PRIVILEGED") == PackageManager.PERMISSION_GRANTED) {
-            bluetoothAdapter?.getProfileProxy(context, object : BluetoothProfile.ServiceListener {
-                override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
-                    if (profile == BluetoothProfile.A2DP) {
-                        try {
-                            if (proxy.getConnectionState(device) == BluetoothProfile.STATE_DISCONNECTED) {
-                                Log.d(TAG, "Already disconnected from A2DP")
-                                return
-                            }
-                            val method = proxy.javaClass.getMethod(
-                                "setConnectionPolicy", BluetoothDevice::class.java, Int::class.java
-                            )
-                            Log.d(TAG, "calling A2DP.setConnectionPolicy for ${device?.address} to 0")
-                            method.invoke(proxy, device, 0)
-                        } catch (e: Exception) {
-                            e.printStackTrace()
-                        } finally {
-                            bluetoothAdapter.closeProfileProxy(BluetoothProfile.A2DP, proxy)
-                        }
-                    }
-                }
-
-                override fun onServiceDisconnected(profile: Int) {}
-            }, BluetoothProfile.A2DP)
-        } else {
-            Log.d(TAG, "not disconnecting A2DP, no BLUETOOTH_PRIVILEGED permission")
-        }
-        if (checkSelfPermission("android.permission.MODIFY_PHONE_STATE") == PackageManager.PERMISSION_GRANTED) {
-            bluetoothAdapter?.getProfileProxy(context, object : BluetoothProfile.ServiceListener {
-                override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
-                    if (profile == BluetoothProfile.HEADSET) {
-                        try {
-                            val method =
-                                proxy.javaClass.getMethod(
-                                    "setConnectionPolicy",
-                                    BluetoothDevice::class.java,
-                                    Int::class.java
-                                )
-                            Log.d(TAG, "calling HEADSET.setConnectionPolicy for ${device?.address} to 0")
-                            method.invoke(proxy, device, 0)
-                        } catch (e: Exception) {
-                            e.printStackTrace()
-                        } finally {
-                            bluetoothAdapter.closeProfileProxy(BluetoothProfile.HEADSET, proxy)
-                        }
-                    }
-                }
-
-                override fun onServiceDisconnected(profile: Int) {}
-            }, BluetoothProfile.HEADSET)
-        } else {
-            Log.d(TAG, "not disconnecting HEADSET, no MODIFIY_PHONE_STATE permission")
-        }
+        requestAudioProfiles(context, device, AudioProfileRequestGate.Intent.DISCONNECT)
     }
 
     fun connectAudio(context: Context, device: BluetoothDevice?) {
-        bluetoothTrace("connectAudio requested address=${device?.address} caller=${Throwable().stackTrace.take(6).joinToString { frame -> frame.methodName + ":" + frame.lineNumber }} privileged=${checkSelfPermission("android.permission.BLUETOOTH_PRIVILEGED")} modifyPhone=${checkSelfPermission("android.permission.MODIFY_PHONE_STATE")}")
-        val bluetoothAdapter = context.getSystemService(BluetoothManager::class.java).adapter
+        requestAudioProfiles(context, device, AudioProfileRequestGate.Intent.CONNECT)
+    }
 
-        bluetoothAdapter?.getProfileProxy(context, object : BluetoothProfile.ServiceListener {
-            override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
-                if (profile == BluetoothProfile.A2DP) {
-                    if (context.checkSelfPermission("android.permission.BLUETOOTH_PRIVILEGED") == PackageManager.PERMISSION_GRANTED) {
-                        try {
-                            val policyMethod = proxy.javaClass.getMethod(
-                                "setConnectionPolicy",
-                                BluetoothDevice::class.java,
-                                Int::class.java
-                            )
-                            Log.d(TAG, "calling A2DP.setConnectionPolicy for ${device?.address} to 100")
-                            policyMethod.invoke(proxy, device, 100)
+    private fun clearAudioProfileRequests(shutdown: Boolean = false) {
+        synchronized(audioProfileGate) {
+            if (shutdown) audioProfileGate.shutdown() else audioProfileGate.reset()
+            audioProfileHandler.removeCallbacksAndMessages(audioProfileCallbackToken)
+        }
+    }
 
-                            val connectMethod =
-                                proxy.javaClass.getMethod("connect", BluetoothDevice::class.java)
-                            connectMethod.invoke(
-                                proxy, device
-                            )
-                        } catch (e: Exception) {
-                            e.printStackTrace()
-                        } finally {
-                            bluetoothAdapter.closeProfileProxy(BluetoothProfile.A2DP, proxy)
-                            if (MediaController.pausedWhileTakingOver) {
-                                MediaController.sendPlay()
+    private fun requestAudioProfiles(
+        context: Context, requestedDevice: BluetoothDevice?, intent: AudioProfileRequestGate.Intent
+    ) {
+        synchronized(audioProfileGate) {
+            val peer = requestedDevice ?: return
+            val generation = sessionGuard.currentGeneration() ?: return
+            val primary = BluetoothConnectionManager.aacpSocket ?: return
+            if (!primary.isConnected || this.device != peer) return
+            val adapter = context.getSystemService(BluetoothManager::class.java).adapter ?: return
+            bluetoothTrace("audio profile request intent=$intent address=${peer.address} generation=$generation")
+            for (requestedProfile in listOf(BluetoothProfile.A2DP, BluetoothProfile.HEADSET)) {
+                val request = audioProfileGate.begin(requestedProfile, generation, peer, intent) ?: continue
+                // This bounds proxy acquisition, not ear-state changes or an opposite request.
+                val expiry = Runnable {
+                    synchronized(audioProfileGate) { audioProfileGate.expire(request) }
+                }
+                if (!audioProfileHandler.postAtTime(expiry, audioProfileCallbackToken,
+                        SystemClock.uptimeMillis() + 5_000L)) {
+                    audioProfileGate.release(request)
+                    continue
+                }
+                fun release() {
+                    audioProfileHandler.removeCallbacks(expiry)
+                    audioProfileGate.release(request)
+                }
+                val listener = object : BluetoothProfile.ServiceListener {
+                    override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
+                        synchronized(audioProfileGate) {
+                            try {
+                                AudioProfileRequestGate.withProxyCleanup(
+                                    close = { adapter.closeProfileProxy(profile, proxy) }
+                                ) {
+                                    fun current() = audioProfileGate.isCurrent(request,
+                                        sessionGuard.currentGeneration(), this@AirPodsService.device) &&
+                                        BluetoothConnectionManager.aacpSocket === primary && primary.isConnected
+                                    if (profile != requestedProfile || !current()) return@withProxyCleanup
+                                    val permission = if (profile == BluetoothProfile.A2DP)
+                                        "android.permission.BLUETOOTH_PRIVILEGED" else "android.permission.MODIFY_PHONE_STATE"
+                                    val canSetPolicy = context.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
+                                    // Preserve unprivileged A2DP connect, but never acquire-and-leak HEADSET.
+                                    if (!canSetPolicy && (intent == AudioProfileRequestGate.Intent.DISCONNECT ||
+                                            profile == BluetoothProfile.HEADSET)) return@withProxyCleanup
+                                    val state = when (proxy.getConnectionState(request.device)) {
+                                        BluetoothProfile.STATE_CONNECTED -> AudioProfileRequestGate.State.CONNECTED
+                                        BluetoothProfile.STATE_CONNECTING -> AudioProfileRequestGate.State.CONNECTING
+                                        BluetoothProfile.STATE_DISCONNECTING -> AudioProfileRequestGate.State.DISCONNECTING
+                                        else -> AudioProfileRequestGate.State.DISCONNECTED
+                                    }
+                                    if (!current()) return@withProxyCleanup
+                                    if (AudioProfileRequestGate.needsMutation(intent, state)) {
+                                        if (canSetPolicy) {
+                                            val policy = if (intent == AudioProfileRequestGate.Intent.CONNECT) 100 else 0
+                                            Log.d(TAG, "calling profile=$profile setConnectionPolicy for ${request.device.address} to $policy")
+                                            proxy.javaClass.getMethod("setConnectionPolicy", BluetoothDevice::class.java,
+                                                Int::class.java).invoke(proxy, request.device, policy)
+                                        }
+                                        if (intent == AudioProfileRequestGate.Intent.CONNECT && current()) {
+                                            proxy.javaClass.getMethod("connect", BluetoothDevice::class.java)
+                                                .invoke(proxy, request.device)
+                                        }
+                                    }
+                                    // Explicit takeover must still resume when A2DP was already connected.
+                                    if (intent == AudioProfileRequestGate.Intent.CONNECT && profile == BluetoothProfile.A2DP &&
+                                        canSetPolicy && current() && MediaController.pausedWhileTakingOver) {
+                                        MediaController.sendPlay()
+                                    }
+                                }
+                            } catch (e: Exception) {
+                                Log.e(TAG, "Audio profile request failed profile=$profile intent=$intent", e)
+                            } finally {
+                                release()
                             }
                         }
                     }
-                    else {
-                        val connectMethod =
-                            proxy.javaClass.getMethod("connect", BluetoothDevice::class.java)
-                        connectMethod.invoke(
-                            proxy, device
-                        )
-                        Log.d(TAG, "not setting connection policy for A2DP, no BLUETOOTH_PRIVILEGED permission. just called connect")
+
+                    override fun onServiceDisconnected(profile: Int) {
+                        synchronized(audioProfileGate) { release() }
                     }
                 }
-            }
-
-            override fun onServiceDisconnected(profile: Int) {}
-        }, BluetoothProfile.A2DP)
-
-        bluetoothAdapter?.getProfileProxy(context, object : BluetoothProfile.ServiceListener {
-            override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
-                if (profile == BluetoothProfile.HEADSET) {
-                    if (checkSelfPermission("android.permission.MODIFY_PHONE_STATE") == PackageManager.PERMISSION_GRANTED) {
-                        try {
-                            val policyMethod = proxy.javaClass.getMethod(
-                                "setConnectionPolicy",
-                                BluetoothDevice::class.java,
-                                Int::class.java
-                            )
-                            Log.d(
-                                TAG,
-                                "calling HEADSET.setConnectionPolicy for ${device?.address} to 100"
-                            )
-                            policyMethod.invoke(proxy, device, 100)
-                            val connectMethod =
-                                proxy.javaClass.getMethod("connect", BluetoothDevice::class.java)
-                            connectMethod.invoke(proxy, device)
-                        } catch (e: Exception) {
-                            e.printStackTrace()
-                        } finally {
-                            bluetoothAdapter.closeProfileProxy(BluetoothProfile.HEADSET, proxy)
-                        }
-                    } else {
-                        Log.d(TAG, "not setting connection policy for HEADSET, no MODIFIY_PHONE_STATE permission")
-                    }
+                try {
+                    if (!adapter.getProfileProxy(context, listener, requestedProfile)) release()
+                } catch (e: Exception) {
+                    release()
+                    Log.e(TAG, "Audio profile proxy acquisition failed profile=$requestedProfile", e)
                 }
             }
-
-            override fun onServiceDisconnected(profile: Int) {}
-        }, BluetoothProfile.HEADSET)
+        }
     }
+
 
     fun setName(name: String) {
         aacpManager.sendRename(name)
@@ -3373,6 +3419,9 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
 
     @SuppressLint("MissingPermission")
     override fun onDestroy() {
+        clearAudioProfileRequests(shutdown = true)
+        cancelHeadTrackingRequest()
+        notificationContentGate.clear()
         diagnosticMonitor?.stop()
         diagnosticMonitor = null
         if (this::attManager.isInitialized) attManager.stopReader()
@@ -3425,29 +3474,61 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
     }
 
     var isHeadTrackingActive = false
+    private var initialHeadTrackingProbe = false
 
-    fun startHeadTracking() {
-        isHeadTrackingActive = true
-        val useAlternatePackets =
-            sharedPreferences.getBoolean("use_alternate_head_tracking_packets", true)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && aacpManager.getControlCommandStatus(
-                AACPManager.Companion.ControlCommandIdentifiers.OWNS_CONNECTION
-            )?.value?.get(0)?.toInt() != 1
-        ) {
-            takeOver("call", startHeadTrackingAgain = true)
-            Log.d(TAG, "Taking over for head tracking")
-        } else {
-            Log.w(TAG, "Will not be taking over for head tracking, might not work.")
+    @Synchronized
+    fun startHeadTracking(expectedRevision: Long? = null) {
+        if (expectedRevision != null && headTrackingGate.revision() != expectedRevision) return
+        val generation = sessionGuard.currentGeneration() ?: return
+        val socket = BluetoothConnectionManager.aacpSocket ?: return
+        if (!socket.isConnected) return
+        val request = headTrackingGate.begin(generation)
+        if (request == null) {
+            // A real gesture request may keep an existing connection-time probe alive,
+            // but cannot create another takeover or retry chain.
+            if (expectedRevision == null) initialHeadTrackingProbe = false
+            return
         }
-        if (useAlternatePackets) {
-            aacpManager.sendDataPacket(aacpManager.createAlternateStartHeadTrackingPacket())
-        } else {
-            aacpManager.sendStartHeadTracking()
+        initialHeadTrackingProbe = expectedRevision != null
+        trackingHandler.removeCallbacksAndMessages(trackingCallbackToken)
+        isHeadTrackingActive = true
+        sendHeadTrackingProbe()
+        val ownership = aacpManager.getControlCommandStatus(
+            AACPManager.Companion.ControlCommandIdentifiers.OWNS_CONNECTION
+        )?.value?.firstOrNull()?.toInt()
+        // Missing echo is unknown, not evidence that we should repeatedly steal the route.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && headTrackingGate.claimTakeover(request, ownership)) {
+            takeOver("call", trackingRequest = request)
+            trackingHandler.postAtTime({
+                synchronized(this@AirPodsService) {
+                    if (headTrackingGate.isCurrent(request, sessionGuard.currentGeneration()) &&
+                        BluetoothConnectionManager.aacpSocket === socket && socket.isConnected &&
+                        headTrackingGate.claimFollowUp(request)) sendHeadTrackingProbe()
+                }
+            }, trackingCallbackToken, SystemClock.uptimeMillis() + 1000)
         }
         HeadTracking.reset()
     }
 
+    private fun sendHeadTrackingProbe() {
+        if (sharedPreferences.getBoolean("use_alternate_head_tracking_packets", true)) {
+            aacpManager.sendDataPacket(aacpManager.createAlternateStartHeadTrackingPacket())
+        } else {
+            aacpManager.sendStartHeadTracking()
+        }
+    }
+
+    @Synchronized
+    private fun cancelHeadTrackingRequest() {
+        headTrackingGate.cancel()
+        trackingHandler.removeCallbacksAndMessages(trackingCallbackToken)
+        initialHeadTrackingProbe = false
+        isHeadTrackingActive = false
+    }
+
+    @Synchronized
     fun stopHeadTracking() {
+        cancelHeadTrackingRequest()
         val useAlternatePackets =
             sharedPreferences.getBoolean("use_alternate_head_tracking_packets", true)
         if (useAlternatePackets) {

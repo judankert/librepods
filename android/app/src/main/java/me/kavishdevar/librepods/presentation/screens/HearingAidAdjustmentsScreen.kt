@@ -35,6 +35,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -47,13 +49,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import dev.chrisbanes.haze.materials.ExperimentalHazeMaterialsApi
-import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import me.kavishdevar.librepods.R
 import me.kavishdevar.librepods.bluetooth.AACPManager
 import me.kavishdevar.librepods.data.HearingAidSettings
+import me.kavishdevar.librepods.data.AttSettingsEdit
+import me.kavishdevar.librepods.data.peerEnabled
 import me.kavishdevar.librepods.data.parseHearingAidSettingsResponse
 import me.kavishdevar.librepods.data.sendHearingAidSettings
 import me.kavishdevar.librepods.presentation.components.StyledSlider
+
 import me.kavishdevar.librepods.presentation.components.StyledToggle
 import me.kavishdevar.librepods.presentation.theme.DesignSystem
 import me.kavishdevar.librepods.presentation.theme.LocalDesignSystem
@@ -69,8 +74,15 @@ private const val TAG = "HearingAidAdjustments"
 fun HearingAidAdjustmentsScreen(viewModel: AirPodsViewModel) {
     val verticalScrollState = rememberScrollState()
     val state by viewModel.uiState.collectAsState()
+    LaunchedEffect(viewModel, state.isLocallyConnected) { viewModel.requestAttSettings() }
 
-    val debounceJob = remember { mutableStateOf<Job?>(null) }
+    val generation = state.attGeneration
+    val ready = state.attReady
+    val userEdit = remember { mutableStateOf<AttSettingsEdit?>(null) }
+    val submittedEdit = remember { mutableStateOf<AttSettingsEdit?>(null) }
+    fun markEdited() {
+        userEdit.value = AttSettingsEdit(generation, (userEdit.value?.revision ?: 0) + 1)
+    }
 
     val amplificationSliderValue = rememberSaveable { mutableFloatStateOf(0.5f) }
     val balanceSliderValue = rememberSaveable { mutableFloatStateOf(0.5f) }
@@ -81,7 +93,7 @@ fun HearingAidAdjustmentsScreen(viewModel: AirPodsViewModel) {
     val rightEQ = rememberSaveable { mutableStateOf(FloatArray(8)) }
     val ownVoiceAmplification = rememberSaveable { mutableFloatStateOf(0.5f) }
 
-    val initialized = rememberSaveable { mutableStateOf(false) }
+    val initialized = remember { mutableStateOf(false) }
 
     val hearingAidSettings = remember { mutableStateOf(
         HearingAidSettings(
@@ -101,7 +113,16 @@ fun HearingAidAdjustmentsScreen(viewModel: AirPodsViewModel) {
         )
     ) }
 
-    LaunchedEffect(state.hearingAidData) {
+    LaunchedEffect(state.hearingAidData, generation, ready, state.attWriteInProgress) {
+        if (!ready) {
+            initialized.value = false
+            return@LaunchedEffect
+        }
+        // A readback of an earlier queued edit must not replace a newer local edit.
+        if (state.attWriteInProgress) return@LaunchedEffect
+        if (userEdit.value?.generation == generation &&
+            (userEdit.value?.revision ?: 0) > (submittedEdit.value?.revision ?: 0)) return@LaunchedEffect
+        initialized.value = parseHearingAidSettingsResponse(state.hearingAidData) != null
         parseHearingAidSettingsResponse(state.hearingAidData)?.let { parsed ->
             amplificationSliderValue.floatValue = parsed.netAmplification
             balanceSliderValue.floatValue = parsed.balance
@@ -115,15 +136,9 @@ fun HearingAidAdjustmentsScreen(viewModel: AirPodsViewModel) {
         }
     }
 
-    LaunchedEffect(
-        amplificationSliderValue.floatValue,
-        balanceSliderValue.floatValue,
-        toneSliderValue.floatValue,
-        conversationBoostEnabled.value,
-        ambientNoiseReductionSliderValue.floatValue,
-        ownVoiceAmplification.floatValue
-    ) {
-        if (!initialized.value) return@LaunchedEffect
+    // Only a user edit can initiate a write; reads/notifications must not echo.
+    LaunchedEffect(userEdit.value, generation, ready) {
+        if (userEdit.value?.canSend(generation, ready, initialized.value) != true) return@LaunchedEffect
         hearingAidSettings.value = HearingAidSettings(
             leftEQ = leftEQ.value,
             rightEQ = rightEQ.value,
@@ -139,8 +154,15 @@ fun HearingAidAdjustmentsScreen(viewModel: AirPodsViewModel) {
             balance = balanceSliderValue.floatValue,
             ownVoiceAmplification = ownVoiceAmplification.floatValue
         )
-        Log.d(TAG, "Updated settings: ${hearingAidSettings.value}")
-        sendHearingAidSettings(state.hearingAidData, hearingAidSettings.value, debounceJob, viewModel::setATTCharacteristicValue)
+        val settings = hearingAidSettings.value
+        val edit = userEdit.value
+        val currentData = state.hearingAidData.copyOf()
+        delay(100)
+        submittedEdit.value = edit
+        Log.d(TAG, "event=user_edit sid=$generation length=${currentData.size}")
+        sendHearingAidSettings(currentData, settings) { handle, value ->
+            viewModel.setATTCharacteristicValue(handle, value, generation)
+        }
     }
 
     val m3eEnabled = LocalDesignSystem.current == DesignSystem.Material
@@ -156,13 +178,29 @@ fun HearingAidAdjustmentsScreen(viewModel: AirPodsViewModel) {
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         Spacer(modifier = Modifier.height(topPadding))
+        state.hearingReadbackMessage?.takeIf { it.isNotBlank() }?.let { message ->
+            Text(text = message, style = MaterialTheme.typography.bodySmall)
+        }
+        if (!ready || !initialized.value || state.attError != null) {
+            Text(
+                text = state.attError ?: stringResource(R.string.att_settings_loading),
+                style = MaterialTheme.typography.bodyMedium
+            )
+        }
+        if (!ready || state.attError != null) {
+            TextButton(onClick = { viewModel.requestAttSettings() }) {
+                Text(stringResource(R.string.att_settings_retry))
+            }
+        }
 
         StyledSlider(
             label = stringResource(R.string.amplification),
+            enabled = ready && initialized.value,
             valueRange = -1f..1f,
             value = amplificationSliderValue.floatValue,
             onValueChange = {
                 amplificationSliderValue.floatValue = it
+                markEdited()
             },
             startIcon = "􀊥",
             endIcon = "􀊩",
@@ -171,17 +209,24 @@ fun HearingAidAdjustmentsScreen(viewModel: AirPodsViewModel) {
 
         StyledToggle(
             label = stringResource(R.string.swipe_to_control_amplification),
-            checked = state.controlStates[AACPManager.Companion.ControlCommandIdentifiers.HPS_GAIN_SWIPE]?.getOrNull(0) == 0x01.toByte(),
-            onCheckedChange = { viewModel.setControlCommandBoolean(AACPManager.Companion.ControlCommandIdentifiers.HPS_GAIN_SWIPE, it) },
+            checked = state.swipeAmplificationOperation.requestedTarget ?: (peerEnabled(state.controlStates[AACPManager.Companion.ControlCommandIdentifiers.HPS_GAIN_SWIPE]) == true),
+            stateKnown = state.swipeAmplificationOperation.requestedTarget != null || peerEnabled(state.controlStates[AACPManager.Companion.ControlCommandIdentifiers.HPS_GAIN_SWIPE]) != null,
+            enabled = state.isLocallyConnected && !state.swipeAmplificationOperation.pending,
+            onCheckedChange = { viewModel.requestSwipeAmplification(it) },
             description = stringResource(R.string.swipe_amplification_description)
         )
+        hearingControlDiagnostic(state.swipeAmplificationOperation.outcome, swipe = true)?.let { message ->
+            Text(text = message, style = MaterialTheme.typography.bodySmall)
+        }
 
         StyledSlider(
             label = stringResource(R.string.balance),
+            enabled = ready && initialized.value,
             valueRange = -1f..1f,
             value = balanceSliderValue.floatValue,
             onValueChange = {
                 balanceSliderValue.floatValue = it
+                markEdited()
             },
             snapPoints = listOf(-1f, 0f, 1f),
             startLabel = stringResource(R.string.left),
@@ -191,10 +236,12 @@ fun HearingAidAdjustmentsScreen(viewModel: AirPodsViewModel) {
 
         StyledSlider(
             label = stringResource(R.string.tone),
+            enabled = ready && initialized.value,
             valueRange = -1f..1f,
             value = toneSliderValue.floatValue,
             onValueChange = {
                 toneSliderValue.floatValue = it
+                markEdited()
             },
             startLabel = stringResource(R.string.darker),
             endLabel = stringResource(R.string.brighter),
@@ -203,10 +250,12 @@ fun HearingAidAdjustmentsScreen(viewModel: AirPodsViewModel) {
 
         StyledSlider(
             label = stringResource(R.string.ambient_noise_reduction),
+            enabled = ready && initialized.value,
             valueRange = 0f..1f,
             value = ambientNoiseReductionSliderValue.floatValue,
             onValueChange = {
                 ambientNoiseReductionSliderValue.floatValue = it
+                markEdited()
             },
             startLabel = stringResource(R.string.less),
             endLabel = stringResource(R.string.more),
@@ -215,8 +264,9 @@ fun HearingAidAdjustmentsScreen(viewModel: AirPodsViewModel) {
 
         StyledToggle(
             label = stringResource(R.string.conversation_boost),
+            enabled = ready && initialized.value,
             checked = conversationBoostEnabled.value,
-            onCheckedChange = { conversationBoostEnabled.value = it },
+            onCheckedChange = { conversationBoostEnabled.value = it; markEdited() },
             description = stringResource(R.string.conversation_boost_description)
         )
 
