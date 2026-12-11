@@ -162,6 +162,21 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
     private var disconnectedBecauseReversed = false
     private var otherDeviceTookOver = false
 
+    private fun bluetoothTrace(message: String) {
+        Log.d(TAG, "[DEBUG-BTTRACE] $message")
+    }
+
+    private fun socketTrace(label: String) {
+        val aacp = BluetoothConnectionManager.aacpSocket
+        val att = BluetoothConnectionManager.attSocket
+        bluetoothTrace(
+            "$label device=${device?.address} " +
+                "aacp=${aacp?.let { System.identityHashCode(it) }}:${aacp?.isConnected} " +
+                "att=${att?.let { System.identityHashCode(it) }}:${att?.isConnected} " +
+                "thread=${Thread.currentThread().name}"
+        )
+    }
+
     data class ServiceConfig(
         var deviceName: String = "AirPods",
         var earDetectionEnabled: Boolean = true,
@@ -712,6 +727,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
         connectionReceiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
                 if (intent?.action == AirPodsNotifications.AIRPODS_CONNECTION_DETECTED) {
+                    bluetoothTrace("connection detected broadcast")
                     device = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                         intent.getParcelableExtra("device", BluetoothDevice::class.java)!!
                     } else {
@@ -740,6 +756,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
 //                    }
 
                 } else if (intent?.action == AirPodsNotifications.AIRPODS_DISCONNECTED) {
+                    socketTrace("disconnect broadcast received")
                     device = null
 //                    isConnectedLocally = false
                     popupShown = false
@@ -2483,7 +2500,13 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
             val name = context?.getSharedPreferences("settings", MODE_PRIVATE)
                 ?.getString("name", bluetoothDevice?.name)
             if (bluetoothDevice != null && !action.isNullOrEmpty()) {
-                Log.d(TAG, "Received bluetooth connection broadcast: action=$action")
+                Log.d(
+                    TAG,
+                    "[DEBUG-BTTRACE] broadcast action=$action device=${bluetoothDevice.address} " +
+                        "name=${bluetoothDevice.name} " +
+                        "state=${intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1)} " +
+                        "previous=${intent.getIntExtra(BluetoothProfile.EXTRA_PREVIOUS_STATE, -1)}"
+                )
                 val uuid = ParcelUuid.fromString("74ec2172-0bad-4d01-8f77-997b2be0722a")
 
                 if (BluetoothDevice.ACTION_ACL_CONNECTED == action) {
@@ -2719,6 +2742,10 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
     fun connectToSocket(
         adapter: BluetoothAdapter, device: BluetoothDevice, manual: Boolean = false
     ) {
+        bluetoothTrace(
+            "connect requested address=${device.address} manual=$manual " +
+                "existing=${BluetoothConnectionManager.aacpSocket?.isConnected}"
+        )
         if (BluetoothConnectionManager.aacpSocket != null && BluetoothConnectionManager.aacpSocket?.isConnected == true) return
         Log.d(TAG, "<LogCollector:Start> Connecting to socket")
         val uuid: ParcelUuid = ParcelUuid.fromString("74ec2172-0bad-4d01-8f77-997b2be0722a")
@@ -2736,6 +2763,10 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                 withTimeout(5000.milliseconds) {
                     try {
                         socket.connect()
+                        bluetoothTrace(
+                            "AACP socket.connect returned address=${device.address} " +
+                                "socket=${System.identityHashCode(socket)} connected=${socket.isConnected}"
+                        )
                         this@AirPodsService.device = device
                         val xposedRemotePref = XposedRemotePrefProvider.create()
                         val attSocket = if (xposedRemotePref.getBoolean("vendor_id_hook", false)) {
@@ -2747,6 +2778,10 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                             )
                         } else null
                         attSocket?.connect()
+                        bluetoothTrace(
+                            "ATT socket.connect returned socket=${attSocket?.let { System.identityHashCode(it) }} " +
+                                "connected=${attSocket?.isConnected}"
+                        )
 
                         if (attSocket != null) {
                             attManager.startReader()
@@ -2757,6 +2792,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
 
                         BluetoothConnectionManager.aacpSocket = socket
                         BluetoothConnectionManager.attSocket = attSocket
+                        socketTrace("sockets assigned")
 
                         // Create AirPodsInstance from stored config if available
                         if (airpodsInstance == null && config.airpodsModelNumber.isNotEmpty()) {
@@ -2793,6 +2829,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                         }
                         sendBroadcast(Intent(AirPodsNotifications.AIRPODS_L2CAP_CONNECTED))
                     } catch (e: Exception) {
+                        bluetoothTrace("connect transaction failed: ${e.javaClass.simpleName}: ${e.message}")
 //                        sharedPreferences.edit { putBoolean("connection_successful", false) }
                         Log.d(
                             TAG, "<LogCollector:Complete:Failed> Socket not connected, ${e.message}"
@@ -2891,6 +2928,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                                 }
 
                             } else if (bytesRead == -1) {
+                                socketTrace("AACP reader received EOF")
                                 Log.d("AirPodsService", "socket closed (bytesRead = -1)")
                                 sendBroadcast(Intent(AirPodsNotifications.AIRPODS_DISCONNECTED).apply {
                                     setPackage(packageName)
@@ -2899,6 +2937,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                                 return@launch
                             }
                         } catch (e: Exception) {
+                            socketTrace("AACP reader failed: ${e.javaClass.simpleName}: ${e.message}")
                             Log.w(TAG, "Error reading data, we have probably disconnected.")
                             e.printStackTrace()
                             sendBroadcast(Intent(AirPodsNotifications.AIRPODS_DISCONNECTED).apply {
@@ -2909,6 +2948,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                         }
 
                     }
+                    socketTrace("AACP reader exited because socket is no longer connected")
                     Log.d("AirPods Service", "socket closed")
 //                        isConnectedLocally = false
                     aacpManager.disconnected()
@@ -2932,6 +2972,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
     }
 
     fun disconnectForCD() {
+        socketTrace("disconnectForCD closing AACP socket")
         BluetoothConnectionManager.aacpSocket?.close()
         MediaController.pausedWhileTakingOver = false
         Log.d(TAG, "Disconnected from AirPods, showing island.")
@@ -2964,6 +3005,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
 
     fun disconnectAirPods() {
         if (BluetoothConnectionManager.aacpSocket == null) return
+        socketTrace("disconnectAirPods closing AACP socket")
         try {
             BluetoothConnectionManager.aacpSocket?.close()
         } catch(e: Exception) {
@@ -3068,6 +3110,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
     }
 
     fun disconnectAudio(context: Context, device: BluetoothDevice?) {
+        bluetoothTrace("disconnectAudio requested address=${device?.address}")
         val bluetoothAdapter = context.getSystemService(BluetoothManager::class.java).adapter
         if (checkSelfPermission("android.permission.BLUETOOTH_PRIVILEGED") == PackageManager.PERMISSION_GRANTED) {
             bluetoothAdapter?.getProfileProxy(context, object : BluetoothProfile.ServiceListener {
@@ -3125,6 +3168,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
     }
 
     fun connectAudio(context: Context, device: BluetoothDevice?) {
+        bluetoothTrace("connectAudio requested address=${device?.address}")
         val bluetoothAdapter = context.getSystemService(BluetoothManager::class.java).adapter
 
         bluetoothAdapter?.getProfileProxy(context, object : BluetoothProfile.ServiceListener {
